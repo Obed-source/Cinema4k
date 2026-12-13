@@ -29,6 +29,9 @@ import org.bukkit.World;
 import org.bukkit.block.BlockFace;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerResourcePackStatusEvent;
 import org.bukkit.map.MapView;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitTask;
@@ -52,7 +55,7 @@ import io.github.obedsource.cinema4k.video.FrameStream;
  *       once per tick (at most 20 per second).</li>
  * </ul>
  */
-public final class PlaybackService {
+public final class PlaybackService implements Listener {
 
     private static final class Session {
         final Wall wall;
@@ -67,6 +70,8 @@ public final class PlaybackService {
         final AtomicLong sentBytes = new AtomicLong();
         final AtomicLong skipped = new AtomicLong();
         final AtomicLong notReady = new AtomicLong();
+        /** Players who already got the room's sound. A sound is only played after their pack loaded. */
+        final Set<UUID> audioPlayed = ConcurrentHashMap.newKeySet();
         boolean warnedSlow;
         Thread thread;
         BukkitTask tick;
@@ -100,10 +105,41 @@ public final class PlaybackService {
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private volatile Function<String, Collection<Player>> memberSource = id -> List.of();
 
+    /** Players whose audio pack is loaded on their client right now. */
+    private final Set<UUID> packLoaded = ConcurrentHashMap.newKeySet();
+
     public PlaybackService(Plugin plugin, Messages messages, ResourcePackServer packs) {
         this.plugin = plugin;
         this.messages = messages;
         this.packs = packs;
+        Bukkit.getPluginManager().registerEvents(this, plugin);
+    }
+
+    /**
+     * Logs every pack status change so it is visible why sound does or does not play. When a player's
+     * pack finishes loading during a movie, their sound starts right away.
+     */
+    @EventHandler
+    public void onPackStatus(PlayerResourcePackStatusEvent event) {
+        Player player = event.getPlayer();
+        plugin.getLogger().info("Cinema4k: " + player.getName() + " resource pack status: " + event.getStatus());
+        if (event.getStatus() != PlayerResourcePackStatusEvent.Status.SUCCESSFULLY_LOADED) {
+            packLoaded.remove(player.getUniqueId());
+            return;
+        }
+        packLoaded.add(player.getUniqueId());
+        for (Map.Entry<String, Session> entry : sessions.entrySet()) {
+            Session session = entry.getValue();
+            if (!session.audioStarted || session.audioPlayed.contains(player.getUniqueId())
+                    || !session.viewers.contains(player)) {
+                continue;
+            }
+            ResourcePackServer.Pack pack = packsByRoom.get(entry.getKey());
+            if (pack != null) {
+                session.audioPlayed.add(player.getUniqueId());
+                player.playSound(player.getLocation(), pack.soundKey(), SoundCategory.MASTER, 1f, 1f);
+            }
+        }
     }
 
     /** Who is in a room right now. Set by the plugin so late joiners receive the picture too. */
@@ -250,8 +286,15 @@ public final class PlaybackService {
             return;
         }
         for (Player p : session.viewers) {
-            if (p.isOnline()) {
+            if (!p.isOnline()) {
+                continue;
+            }
+            if (packLoaded.contains(p.getUniqueId())) {
+                session.audioPlayed.add(p.getUniqueId());
                 p.playSound(p.getLocation(), pack.soundKey(), SoundCategory.MASTER, 1f, 1f);
+            } else {
+                plugin.getLogger().info("Cinema4k: " + p.getName()
+                        + " has not loaded the audio pack yet; the sound starts when it loads.");
             }
         }
     }
