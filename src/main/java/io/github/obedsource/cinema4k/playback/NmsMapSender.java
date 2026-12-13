@@ -7,6 +7,7 @@ import java.util.Optional;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 
+import io.netty.channel.Channel;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBundlePacket;
@@ -17,6 +18,10 @@ import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
 /**
  * Map patches through NMS. Compiled against the Mojang-mapped Paper 1.21.4 server jar; it is only
  * loaded when {@link PatchSender#nmsOrNull()} succeeds.
+ *
+ * <p>Packets are written straight to the Netty channel, as vanilla does. Going through
+ * {@code connection.send} from a non-main thread would queue them in Paper's pending actions,
+ * which only the main thread flushes.
  */
 final class NmsMapSender implements PatchSender {
 
@@ -33,11 +38,16 @@ final class NmsMapSender implements PatchSender {
         for (Object packet : packets) {
             list.add((Packet<? super ClientGamePacketListener>) packet);
         }
-        ((CraftPlayer) p).getHandle().connection.send(new ClientboundBundlePacket(list));
+        channel(p).writeAndFlush(new ClientboundBundlePacket(list));
     }
 
     @Override
     public boolean ready(Player p) {
-        return ((CraftPlayer) p).getHandle().connection.connection.channel.isWritable();
+        Channel channel = channel(p);
+        return channel.isActive() && channel.isWritable();
+    }
+
+    private static Channel channel(Player p) {
+        return ((CraftPlayer) p).getHandle().connection.connection.channel;
     }
 }

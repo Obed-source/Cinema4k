@@ -20,6 +20,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
+import java.util.logging.Level;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -64,6 +65,9 @@ public final class PlaybackService {
         final Map<UUID, byte[]> lastFrames = new ConcurrentHashMap<>();
         final AtomicLong sendNanos = new AtomicLong();
         final AtomicLong sentBytes = new AtomicLong();
+        final AtomicLong skipped = new AtomicLong();
+        final AtomicLong notReady = new AtomicLong();
+        boolean warnedSlow;
         Thread thread;
         BukkitTask tick;
         int ticks;
@@ -221,9 +225,12 @@ public final class PlaybackService {
                 long render = session.wall.drainRenderNanos();
                 long send = session.sendNanos.getAndSet(0);
                 long bytes = session.sentBytes.getAndSet(0);
+                long skippedFrames = session.skipped.getAndSet(0);
+                long notReady = session.notReady.getAndSet(0);
                 plugin.getLogger().info("Cinema4k playback " + roomId + ": frame " + snapshot.version()
                         + ", render " + (render / 1_000_000L) + " ms, send " + (send / 1_000_000L)
-                        + " ms, sent " + (bytes / 1024) + " KB over the last 100 ticks"
+                        + " ms, sent " + (bytes / 1024) + " KB, skipped " + skippedFrames
+                        + " frames, " + notReady + " viewer-frames waited over the last 100 ticks"
                         + (session.patches != null ? " (NMS)" : " (Bukkit)") + ".");
             }
             if (!session.audioStarted) {
@@ -317,6 +324,11 @@ public final class PlaybackService {
         int cols = session.wall.cols();
         int rows = session.wall.rows();
         int width = session.wall.pixelWidth();
+        int fps = (int) Math.max(1, 1_000_000_000L / frameNanos);
+        // Never skip more than this many frames in a row: at least ~5 fps reach the wall, even when
+        // the decoder cannot keep up. Without this, one slow stretch could freeze the picture.
+        int maxSkipInRow = Math.max(1, fps / 5);
+        int skippedInRow = 0;
         long start = -1;
         long index = 0;
         long published = 0;
@@ -329,8 +341,18 @@ public final class PlaybackService {
                 }
                 long due = start + index * frameNanos;
                 index++;
-                if (now - due > frameNanos) {
+                long late = now - due;
+                if (late > frameNanos && skippedInRow < maxSkipInRow) {
+                    skippedInRow++;
+                    session.skipped.incrementAndGet();
                     continue; // behind the clock: skip this frame, do not convert it
+                }
+                skippedInRow = 0;
+                if (late > 1_000_000_000L && !session.warnedSlow) {
+                    session.warnedSlow = true;
+                    plugin.getLogger().warning("Cinema4k: the decoder is slower than " + fps
+                            + " fps for room " + roomId + "; the picture will lag behind the audio."
+                            + " Lower fps, use a smaller wall, or pre-render the video.");
                 }
                 sleepUntil(due);
                 byte[] pixels = session.stream.dither();
@@ -345,8 +367,9 @@ public final class PlaybackService {
                 previous = pixels;
                 published++;
             }
-        } catch (IOException e) {
-            plugin.getLogger().warning("Playback stopped for " + roomId + ": " + e.getMessage());
+        } catch (Throwable t) {
+            // Any failure here would otherwise stop the thread silently and freeze the wall.
+            plugin.getLogger().log(Level.SEVERE, "Playback crashed for " + roomId, t);
         }
         // The video ended or failed. The tick task removes the screen on the main thread.
         session.finished = true;
@@ -368,7 +391,11 @@ public final class PlaybackService {
         // Viewers with the same base frame share one set of packets.
         IdentityHashMap<byte[], List<Player>> groups = new IdentityHashMap<>();
         for (Player p : viewers) {
-            if (!p.isOnline() || !s.patches.ready(p)) {
+            if (!p.isOnline()) {
+                continue;
+            }
+            if (!s.patches.ready(p)) {
+                s.notReady.incrementAndGet();
                 continue;
             }
             groups.computeIfAbsent(s.lastFrames.get(p.getUniqueId()), k -> new ArrayList<>()).add(p);
@@ -377,11 +404,12 @@ public final class PlaybackService {
         int refresh = published % 4 == 0 ? (int) ((published / 4) % tiles) : -1;
 
         for (Map.Entry<byte[], List<Player>> group : groups.entrySet()) {
-            List<Object> packets = buildPatches(s, group.getKey(), next, refresh);
+            long[] bytes = new long[1];
+            List<Object> packets = buildPatches(s, group.getKey(), next, refresh, bytes);
             for (Player p : group.getValue()) {
                 if (!packets.isEmpty()) {
                     s.patches.sendFrame(p, packets);
-                    s.sentBytes.addAndGet(packets.size());
+                    s.sentBytes.addAndGet(bytes[0]);
                 }
                 s.lastFrames.put(p.getUniqueId(), next);
             }
@@ -389,7 +417,7 @@ public final class PlaybackService {
     }
 
     /** Patch packets that turn {@code base} into {@code next}. A null base means the whole frame. */
-    private static List<Object> buildPatches(Session s, byte[] base, byte[] next, int refreshTile) {
+    private static List<Object> buildPatches(Session s, byte[] base, byte[] next, int refreshTile, long[] bytesOut) {
         List<Object> out = new ArrayList<>();
         int cols = s.wall.cols();
         int rows = s.wall.rows();
@@ -432,6 +460,7 @@ public final class PlaybackService {
                 for (int y = 0; y < h; y++) {
                     System.arraycopy(next, origin + (minY + y) * width + minX, data, y * w, w);
                 }
+                bytesOut[0] += data.length;
                 out.add(s.patches.patch(s.mapIds.get(index), minX, minY, w, h, data));
             }
         }

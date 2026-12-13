@@ -28,8 +28,8 @@ public final class FrameStream implements AutoCloseable {
         this.height = height;
         this.ordered = ordered;
         this.rgb = new byte[width * height * 3];
-        List<String> cmd = List.of(ffmpeg, "-hide_banner", "-loglevel", "error",
-                "-ss", String.format(java.util.Locale.ROOT, "%.3f", Math.max(0, startSeconds)),
+        List<String> cmd = List.of(ffmpeg, "-hide_banner", "-loglevel", "error", "-threads", "0",
+                "-ss",String.format(java.util.Locale.ROOT, "%.3f", Math.max(0, startSeconds)),
                 "-i", input.toString(), "-an",
                 "-vf", VideoPipeline.filter(width, height, fps, crop),
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-");
