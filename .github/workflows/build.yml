@@ -26,7 +26,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "9.4.1"
+          gradle-version: "9.7.1"
 
       - name: Build plugin jar
         run: gradle --no-daemon build
