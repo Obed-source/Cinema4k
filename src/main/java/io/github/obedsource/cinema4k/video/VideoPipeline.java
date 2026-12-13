@@ -48,6 +48,9 @@ public final class VideoPipeline {
         Files.createDirectories(outDir);
         boolean hasAudio = extractAudio(o, input, outDir.resolve("audio"));
         int audioSegments = hasAudio ? countSegments(outDir.resolve("audio")) : 0;
+        if (hasAudio) {
+            extractFullAudio(o, input, outDir.resolve("audio").resolve("full.ogg"));
+        }
 
         Properties manifest = new Properties();
         manifest.setProperty("format", "c4k2-source");
@@ -153,6 +156,20 @@ public final class VideoPipeline {
             return false;
         }
         return process.exitValue() == 0 && Files.exists(audioDir.resolve("a00000.ogg"));
+    }
+
+    /** One continuous mono Ogg file, used for playback. The segments remain for future seeking. */
+    private static void extractFullAudio(Options o, Path input, Path target) throws IOException, InterruptedException {
+        List<String> cmd = List.of(o.ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
+                "-i", input.toString(), "-vn", "-ac", "1", "-c:a", "libvorbis", "-b:a", "64k",
+                "-t", String.valueOf(o.maxSeconds()), target.toString());
+        Process process = new ProcessBuilder(cmd)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .start();
+        if (!process.waitFor(30, TimeUnit.MINUTES) || process.exitValue() != 0) {
+            throw new IOException("Could not build the playback audio file.");
+        }
     }
 
     static String segmentName(int index) {

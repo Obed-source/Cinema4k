@@ -1,6 +1,7 @@
 package io.github.obedsource.cinema4k;
 
 import java.io.File;
+import java.io.IOException;
 import java.sql.SQLException;
 
 import org.bukkit.plugin.java.JavaPlugin;
@@ -12,6 +13,8 @@ import io.github.obedsource.cinema4k.listener.SessionListener;
 import io.github.obedsource.cinema4k.listener.RulesListener;
 import io.github.obedsource.cinema4k.listener.SetupListener;
 import io.github.obedsource.cinema4k.listener.TeleportGuard;
+import io.github.obedsource.cinema4k.playback.PlaybackService;
+import io.github.obedsource.cinema4k.playback.ResourcePackServer;
 import io.github.obedsource.cinema4k.room.RoomRepository;
 import io.github.obedsource.cinema4k.room.RoomService;
 import io.github.obedsource.cinema4k.room.RoomSessions;
@@ -27,6 +30,7 @@ import io.github.obedsource.cinema4k.video.VideoService;
 public final class Cinema4kPlugin extends JavaPlugin {
 
     private InventoryJournal journal;
+    private PlaybackService playback;
 
     @Override
     public void onEnable() {
@@ -61,6 +65,18 @@ public final class Cinema4kPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new RulesListener(this, rooms, messages), this);
 
         VideoService videos = new VideoService(this);
+
+        PlaybackService playback = null;
+        try {
+            ResourcePackServer packs = new ResourcePackServer(
+                    getConfig().getInt("video.pack-port", 25580),
+                    getConfig().getString("video.pack-public-url", "http://127.0.0.1:25580"));
+            playback = new PlaybackService(this, messages, packs);
+            rooms.setPlaybackHooks(playback::sendPack, playback::start);
+        } catch (IOException e) {
+            getLogger().warning("Playback disabled: the resource pack server could not start (" + e.getMessage() + ").");
+        }
+        this.playback = playback;
         CinemaCommand command = new CinemaCommand(this, messages, rooms, tools, selections, videos);
         getCommand("cinema").setExecutor(command);
 
@@ -69,6 +85,9 @@ public final class Cinema4kPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        if (playback != null) {
+            playback.shutdown();
+        }
         if (journal != null) {
             journal.close();
         }

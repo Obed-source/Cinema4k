@@ -1,14 +1,17 @@
 package io.github.obedsource.cinema4k.room;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -48,6 +51,8 @@ public final class RoomService {
     private final Map<String, Set<UUID>> approved = new HashMap<>();
     private final Map<UUID, Location> returnPoints = new ConcurrentHashMap<>();
     private final Set<UUID> joining = ConcurrentHashMap.newKeySet();
+    private volatile BiConsumer<Room, Collection<Player>> onCountdown = (room, members) -> { };
+    private volatile BiConsumer<Room, Collection<Player>> onStart = (room, members) -> { };
 
     public RoomService(Plugin plugin, RoomRepository repository, RoomSessions sessions,
                        InventoryService inventory, Messages messages) {
@@ -297,6 +302,33 @@ public final class RoomService {
         return JoinResult.REQUEST_SENT;
     }
 
+    /**
+     * Called when a countdown starts (members receive the audio pack) and when the movie starts.
+     * Set by the playback layer; both default to no-ops.
+     */
+    public void setPlaybackHooks(BiConsumer<Room, Collection<Player>> onCountdown,
+                                 BiConsumer<Room, Collection<Player>> onStart) {
+        this.onCountdown = onCountdown;
+        this.onStart = onStart;
+    }
+
+    /** Online players currently in the room. */
+    public List<Player> onlineMembers(String roomId) {
+        Set<UUID> ids;
+        synchronized (lock) {
+            Set<UUID> set = reservations.get(roomId);
+            ids = set == null ? Set.of() : new HashSet<>(set);
+        }
+        List<Player> online = new ArrayList<>();
+        for (UUID id : ids) {
+            Player p = Bukkit.getPlayer(id);
+            if (p != null) {
+                online.add(p);
+            }
+        }
+        return online;
+    }
+
     private void startCountdown(Room room) {
         synchronized (lock) {
             if (room.state() != Room.State.READY) {
@@ -306,6 +338,7 @@ public final class RoomService {
         }
         int seconds = plugin.getConfig().getInt("rooms.countdown-seconds", 10);
         broadcast(room, messages.format("room.countdown", "%seconds%", String.valueOf(seconds)));
+        onCountdown.accept(room, onlineMembers(room.id()));
         Schedulers.runLater(plugin, seconds * 1000L, () -> {
             synchronized (lock) {
                 if (room.state() != Room.State.COUNTDOWN) {
@@ -314,6 +347,7 @@ public final class RoomService {
                 room.setState(Room.State.PLAYING);
             }
             broadcast(room, messages.format("room.started"));
+            onStart.accept(room, onlineMembers(room.id()));
         });
     }
 

@@ -9,6 +9,8 @@ video:
   ffmpeg-path: ffmpeg
   max-source-height: 1080
   dither: ordered       # ordered (small files, stable) or floyd (smoother, much larger files)
+  pack-port: 25580      # local HTTP port that serves the audio resource packs
+  pack-public-url: http://127.0.0.1:25580   # address clients use to download the pack
   fps: 15               # 1080p decodes at ~14 fps on a single core; 20 needs a smaller screen.
   fit-mode: letterbox   # crop or letterbox
   quality:

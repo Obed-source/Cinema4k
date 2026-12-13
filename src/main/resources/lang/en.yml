@@ -72,6 +72,7 @@ video:
   failed: "Video processing failed: %reason%"
   invalid-url: "Only YouTube video links are accepted (no playlists)."
   disabled: "YouTube videos are disabled on this server."
+  not-ready: "This room has no processed video yet. Use /cinema video first."
 
 error:
   no-permission: "You do not have permission."

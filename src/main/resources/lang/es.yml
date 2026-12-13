@@ -72,6 +72,7 @@ video:
   failed: "Falló el procesamiento del video: %reason%"
   invalid-url: "Solo se aceptan links de video de YouTube (sin playlists)."
   disabled: "Los videos de YouTube están desactivados en este server."
+  not-ready: "Esta sala todavía no tiene video procesado. Usa /cinema video primero."
 
 error:
   no-permission: "No tienes permiso."
