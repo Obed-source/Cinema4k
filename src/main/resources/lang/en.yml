@@ -66,6 +66,13 @@ teleport:
 rules:
   denied: "This action is not allowed in this room."
 
+video:
+  queued: "Processing video for &e%room%&7. You will be told when it is ready."
+  ready: "The video for &e%room%&7 is ready."
+  failed: "Video processing failed: %reason%"
+  invalid-url: "Only YouTube video links are accepted (no playlists)."
+  disabled: "YouTube videos are disabled on this server."
+
 error:
   no-permission: "You do not have permission."
   players-only: "Only players can use this command."

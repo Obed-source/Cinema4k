@@ -18,6 +18,7 @@ import io.github.obedsource.cinema4k.room.RoomSessions;
 import io.github.obedsource.cinema4k.room.Selections;
 import io.github.obedsource.cinema4k.storage.InventoryJournal;
 import io.github.obedsource.cinema4k.tool.Tools;
+import io.github.obedsource.cinema4k.video.VideoService;
 
 /**
  * Entry point. Kept free of global scheduler calls so it stays Folia-safe.
@@ -59,7 +60,8 @@ public final class Cinema4kPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new SetupListener(tools, selections, messages), this);
         getServer().getPluginManager().registerEvents(new RulesListener(this, rooms, messages), this);
 
-        CinemaCommand command = new CinemaCommand(this, messages, rooms, tools, selections);
+        VideoService videos = new VideoService(this);
+        CinemaCommand command = new CinemaCommand(this, messages, rooms, tools, selections, videos);
         getCommand("cinema").setExecutor(command);
 
         getLogger().info("Cinema4k " + getDescription().getVersion() + " enabled.");

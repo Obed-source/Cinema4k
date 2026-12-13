@@ -18,6 +18,8 @@ import io.github.obedsource.cinema4k.room.RoomService.JoinResult;
 import io.github.obedsource.cinema4k.room.Selections;
 import io.github.obedsource.cinema4k.room.WallValidator;
 import io.github.obedsource.cinema4k.tool.Tools;
+import io.github.obedsource.cinema4k.video.VideoService;
+import io.github.obedsource.cinema4k.video.YoutubeDownloader;
 
 /** /cinema subcommands. Every action checks its permission before doing anything. */
 public final class CinemaCommand implements CommandExecutor {
@@ -29,13 +31,16 @@ public final class CinemaCommand implements CommandExecutor {
     private final RoomService rooms;
     private final Tools tools;
     private final Selections selections;
+    private final VideoService videos;
 
-    public CinemaCommand(Plugin plugin, Messages messages, RoomService rooms, Tools tools, Selections selections) {
+    public CinemaCommand(Plugin plugin, Messages messages, RoomService rooms, Tools tools,
+                         Selections selections, VideoService videos) {
         this.plugin = plugin;
         this.messages = messages;
         this.rooms = rooms;
         this.tools = tools;
         this.selections = selections;
+        this.videos = videos;
     }
 
     @Override
@@ -54,6 +59,7 @@ public final class CinemaCommand implements CommandExecutor {
             case "deny" -> deny(sender, args);
             case "start" -> start(sender, args);
             case "delete" -> delete(sender, args);
+            case "video" -> video(sender, args);
             default -> messages.send(sender, "usage");
         }
         return true;
@@ -217,6 +223,41 @@ public final class CinemaCommand implements CommandExecutor {
         String id = args[1].toLowerCase(Locale.ROOT);
         ActionResult result = rooms.delete(player.getUniqueId(), player.hasPermission("cinema.admin"), id);
         messages.send(player, actionKey(result, "delete.ok"), "%room%", id);
+    }
+
+    /** /cinema video <room> <url>: owners and moderators queue a YouTube video for their room. */
+    private void video(CommandSender sender, String[] args) {
+        if (args.length < 3 || !(sender instanceof Player player)) {
+            messages.send(sender, "usage");
+            return;
+        }
+        String id = args[1].toLowerCase(Locale.ROOT);
+        var room = rooms.find(id);
+        if (room.isEmpty()) {
+            messages.send(player, "room.not-found");
+            return;
+        }
+        if (!room.get().canManage(player.getUniqueId()) && !player.hasPermission("cinema.admin")) {
+            messages.send(player, "error.no-permission");
+            return;
+        }
+        if (!plugin.getConfig().getBoolean("video.source.youtube", true)) {
+            messages.send(player, "video.disabled");
+            return;
+        }
+        if (!YoutubeDownloader.isAllowed(args[2])) {
+            messages.send(player, "video.invalid-url");
+            return;
+        }
+        messages.send(player, "video.queued", "%room%", id);
+        videos.submit(room.get(), args[2], job -> {
+            if (job.status() == VideoService.Status.READY) {
+                player.sendMessage(messages.format("video.ready", "%room%", id));
+            } else {
+                player.sendMessage(messages.format("video.failed", "%reason%",
+                        job.reason() == null ? "unknown" : job.reason()));
+            }
+        });
     }
 
     private String joinKey(JoinResult result) {

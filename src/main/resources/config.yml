@@ -5,6 +5,9 @@ language: en            # en or es (see lang/)
 video:
   source:
     youtube: true       # Requires yt-dlp and ffmpeg on the host
+  ytdlp-path: yt-dlp    # full path if it is not on PATH
+  ffmpeg-path: ffmpeg
+  max-source-height: 1080
   fps: 20               # 20 = server tick rate. 30 sends packets off the main thread.
   fit-mode: letterbox   # crop or letterbox
   quality:
