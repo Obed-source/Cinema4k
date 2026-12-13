@@ -4,8 +4,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -14,8 +17,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
 
 import org.bukkit.Bukkit;
@@ -57,7 +60,8 @@ public final class PlaybackService {
         final List<Integer> mapIds;
         final PatchSender patches;
         final List<Player> startMembers;
-        final AtomicBoolean needsKeyframe = new AtomicBoolean(true);
+        /** The last frame each viewer has. Missing = the viewer still needs the whole frame. */
+        final Map<UUID, byte[]> lastFrames = new ConcurrentHashMap<>();
         final AtomicLong sendNanos = new AtomicLong();
         final AtomicLong sentBytes = new AtomicLong();
         Thread thread;
@@ -245,18 +249,37 @@ public final class PlaybackService {
         }
     }
 
-    /** Updates the viewer list. A player who was not in the room before gets a full keyframe. */
+    /**
+     * Updates the viewer list. A new viewer has no entry in {@code lastFrames}, so it gets the whole
+     * frame. A viewer who left is forgotten.
+     */
     private void refreshViewers(String roomId, Session session) {
         List<Player> now = List.copyOf(memberSource.apply(roomId));
         Set<UUID> ids = new HashSet<>();
         for (Player p : now) {
             ids.add(p.getUniqueId());
-            if (!session.knownViewers.contains(p.getUniqueId())) {
-                session.needsKeyframe.set(true);
+        }
+        for (UUID gone : session.knownViewers) {
+            if (!ids.contains(gone)) {
+                session.lastFrames.remove(gone);
             }
         }
         session.knownViewers = ids;
         session.viewers = now;
+    }
+
+    /**
+     * Waits until {@code due} with about 1 ms of accuracy. {@code Thread.sleep} can oversleep by a
+     * whole frame on Windows (its timer resolution is ~15.6 ms), so the last part is a spin.
+     */
+    static void sleepUntil(long due) {
+        long left;
+        while ((left = due - System.nanoTime()) > 1_500_000L) {
+            LockSupport.parkNanos(left - 1_000_000L);
+        }
+        while (System.nanoTime() < due) {
+            Thread.onSpinWait();
+        }
     }
 
     /** Stops the room's playback and removes its screen. Must be called on the main thread. */
@@ -294,7 +317,6 @@ public final class PlaybackService {
         int cols = session.wall.cols();
         int rows = session.wall.rows();
         int width = session.wall.pixelWidth();
-        int keyframeEvery = (int) Math.max(1, 2_000_000_000L / frameNanos);
         long start = -1;
         long index = 0;
         long published = 0;
@@ -310,19 +332,14 @@ public final class PlaybackService {
                 if (now - due > frameNanos) {
                     continue; // behind the clock: skip this frame, do not convert it
                 }
-                long wait = due - now;
-                if (wait > 0) {
-                    Thread.sleep(wait / 1_000_000L, (int) (wait % 1_000_000L));
-                }
+                sleepUntil(due);
                 byte[] pixels = session.stream.dither();
                 boolean[] changed = Wall.changedTiles(previous, pixels, width, cols, rows);
                 session.buffer.publish(pixels, changed);
 
                 if (session.patches != null) {
-                    boolean keyframe = previous == null || published % keyframeEvery == 0
-                            || session.needsKeyframe.getAndSet(false);
                     long sendStart = System.nanoTime();
-                    sendPatches(session, previous, pixels, changed, width, keyframe);
+                    sendFrame(session, pixels, published);
                     session.sendNanos.addAndGet(System.nanoTime() - sendStart);
                 }
                 previous = pixels;
@@ -330,44 +347,74 @@ public final class PlaybackService {
             }
         } catch (IOException e) {
             plugin.getLogger().warning("Playback stopped for " + roomId + ": " + e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         }
         // The video ended or failed. The tick task removes the screen on the main thread.
         session.finished = true;
     }
 
-    /** Sends the changed area of each changed tile (or the whole tile on a keyframe) to every viewer. */
-    private static void sendPatches(Session s, byte[] previous, byte[] next, boolean[] changed,
-                                    int width, boolean keyframe) {
+    /**
+     * Sends one frame to every viewer as a single bundle. Each viewer's diff is taken against the
+     * last frame that viewer actually received, so a slow connection never gets a broken picture.
+     * A viewer whose connection is still busy skips this frame and catches up on the next one.
+     *
+     * <p>Every 4th frame, one tile is resent whole, rotating across the wall. This repairs anything
+     * lost or changed on the client without a periodic full-wall spike.
+     */
+    private static void sendFrame(Session s, byte[] next, long published) {
         List<Player> viewers = s.viewers;
         if (viewers.isEmpty()) {
             return;
         }
+        // Viewers with the same base frame share one set of packets.
+        IdentityHashMap<byte[], List<Player>> groups = new IdentityHashMap<>();
+        for (Player p : viewers) {
+            if (!p.isOnline() || !s.patches.ready(p)) {
+                continue;
+            }
+            groups.computeIfAbsent(s.lastFrames.get(p.getUniqueId()), k -> new ArrayList<>()).add(p);
+        }
+        int tiles = s.mapIds.size();
+        int refresh = published % 4 == 0 ? (int) ((published / 4) % tiles) : -1;
+
+        for (Map.Entry<byte[], List<Player>> group : groups.entrySet()) {
+            List<Object> packets = buildPatches(s, group.getKey(), next, refresh);
+            for (Player p : group.getValue()) {
+                if (!packets.isEmpty()) {
+                    s.patches.sendFrame(p, packets);
+                    s.sentBytes.addAndGet(packets.size());
+                }
+                s.lastFrames.put(p.getUniqueId(), next);
+            }
+        }
+    }
+
+    /** Patch packets that turn {@code base} into {@code next}. A null base means the whole frame. */
+    private static List<Object> buildPatches(Session s, byte[] base, byte[] next, int refreshTile) {
+        List<Object> out = new ArrayList<>();
         int cols = s.wall.cols();
         int rows = s.wall.rows();
+        int width = s.wall.pixelWidth();
         int tile = Wall.TILE;
         for (int ty = 0; ty < rows; ty++) {
             for (int tx = 0; tx < cols; tx++) {
                 int index = ty * cols + tx;
-                if (!keyframe && !changed[index]) {
-                    continue;
-                }
-                int base = ty * tile * width + tx * tile;
-                int minX = tile;
-                int minY = tile;
-                int maxX = -1;
-                int maxY = -1;
-                if (keyframe) {
-                    minX = 0;
-                    minY = 0;
-                    maxX = tile - 1;
-                    maxY = tile - 1;
-                } else {
+                int origin = ty * tile * width + tx * tile;
+                int minX = 0;
+                int minY = 0;
+                int maxX = tile - 1;
+                int maxY = tile - 1;
+                if (base != null && index != refreshTile) {
+                    minX = tile;
+                    minY = tile;
+                    maxX = -1;
+                    maxY = -1;
                     for (int y = 0; y < tile; y++) {
-                        int row = base + y * width;
+                        int row = origin + y * width;
+                        if (Arrays.equals(base, row, row + tile, next, row, row + tile)) {
+                            continue;
+                        }
                         for (int x = 0; x < tile; x++) {
-                            if (previous[row + x] != next[row + x]) {
+                            if (base[row + x] != next[row + x]) {
                                 if (x < minX) minX = x;
                                 if (x > maxX) maxX = x;
                                 if (y < minY) minY = y;
@@ -375,25 +422,20 @@ public final class PlaybackService {
                             }
                         }
                     }
-                }
-                if (maxX < 0) {
-                    continue;
+                    if (maxX < 0) {
+                        continue;
+                    }
                 }
                 int w = maxX - minX + 1;
                 int h = maxY - minY + 1;
-                byte[] patch = new byte[w * h];
+                byte[] data = new byte[w * h];
                 for (int y = 0; y < h; y++) {
-                    System.arraycopy(next, base + (minY + y) * width + minX, patch, y * w, w);
+                    System.arraycopy(next, origin + (minY + y) * width + minX, data, y * w, w);
                 }
-                int mapId = s.mapIds.get(index);
-                for (Player p : viewers) {
-                    if (p.isOnline()) {
-                        s.patches.sendPatch(p, mapId, minX, minY, w, h, patch);
-                        s.sentBytes.addAndGet(patch.length);
-                    }
-                }
+                out.add(s.patches.patch(s.mapIds.get(index), minX, minY, w, h, data));
             }
         }
+        return out;
     }
 
     /** Map ids saved for this room, reused so each playback does not create new map files. */

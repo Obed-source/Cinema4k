@@ -1,19 +1,28 @@
 package io.github.obedsource.cinema4k.playback;
 
+import java.util.List;
+
 import org.bukkit.entity.Player;
 
 /**
- * Sends a rectangle of one map's pixels straight to one player. The NMS implementation can be
- * called from any thread; the Bukkit fallback in {@link PlaybackService} runs on the main thread.
+ * Sends map patches to players. The NMS implementation bundles all patches of a frame into one
+ * packet, so the client applies the whole frame at once instead of a half-arrived frame.
  */
 public interface PatchSender {
 
-    void sendPatch(Player p, int mapId, int x, int y, int w, int h, byte[] data);
+    /** Builds one patch packet without sending it. */
+    Object patch(int mapId, int x, int y, int w, int h, byte[] data);
+
+    /** Sends every patch of one frame as a single bundle. */
+    void sendFrame(Player p, List<Object> packets);
+
+    /** False while the player's connection still has unsent data queued. Skip frames for them. */
+    boolean ready(Player p);
 
     /** The NMS sender, or null when this server does not expose Mojang-mapped Paper classes. */
     static PatchSender nmsOrNull() {
         try {
-            Class.forName("net.minecraft.network.protocol.game.ClientboundMapItemDataPacket");
+            Class.forName("net.minecraft.network.protocol.game.ClientboundBundlePacket");
             return new NmsMapSender();
         } catch (Throwable t) {
             return null;
