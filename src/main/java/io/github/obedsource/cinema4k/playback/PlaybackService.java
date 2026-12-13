@@ -19,29 +19,35 @@ import org.bukkit.World;
 import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.scheduler.BukkitTask;
 
 import io.github.obedsource.cinema4k.lang.Messages;
 import io.github.obedsource.cinema4k.room.Room;
 import io.github.obedsource.cinema4k.video.FrameStream;
 
 /**
- * Plays a room's video on its wall: frames decode on a background thread and show on item-frame maps,
- * and the audio comes from a resource pack the members receive when the countdown starts.
+ * Plays a room's video on its wall and its audio through a resource pack.
  *
- * <p>Everything Bukkit-facing runs on the main thread. Only the decoding loop runs elsewhere.
+ * <p>Sync model: a decoding thread fills a {@link FrameBuffer}. One main-thread task runs every tick.
+ * It takes the newest frame, hands it to the whole wall, and starts the audio on the same tick the
+ * first frame appears. Every tile therefore draws the same frame, and the sound starts with the picture.
  */
 public final class PlaybackService {
 
     private static final class Session {
         final Wall wall;
+        final FrameBuffer buffer = new FrameBuffer();
         final FrameStream stream;
-        final Thread thread;
-        volatile boolean running = true;
+        final List<Player> members;
+        Thread thread;
+        BukkitTask tick;
+        boolean audioStarted;
+        volatile boolean finished;
 
-        Session(Wall wall, FrameStream stream, Thread thread) {
+        Session(Wall wall, FrameStream stream, List<Player> members) {
             this.wall = wall;
             this.stream = stream;
-            this.thread = thread;
+            this.members = members;
         }
     }
 
@@ -114,8 +120,7 @@ public final class PlaybackService {
                 Math.max(room.corner1().getBlockZ(), room.corner2().getBlockZ())};
         BlockFace side = viewerSide(room.entry(), min, max);
 
-        FrameBuffer buffer = new FrameBuffer();
-        Wall wall = Wall.build(world, min, max, side, width / Wall.TILE, height / Wall.TILE, buffer);
+        Wall wall = Wall.build(world, min, max, side, width / Wall.TILE, height / Wall.TILE);
 
         FrameStream stream;
         try {
@@ -127,17 +132,46 @@ public final class PlaybackService {
             return;
         }
 
+        // One session object shared by the decoder and the tick, so both use the same frame buffer.
         long frameMillis = Math.max(1, 1000L / fps);
-        Thread thread = new Thread(() -> decodeLoop(room.id(), stream, buffer, frameMillis), "Cinema4k-Decode-" + room.id());
-        thread.setDaemon(true);
-        sessions.put(room.id(), new Session(wall, stream, thread));
-        thread.start();
+        Session active = new Session(wall, stream, List.copyOf(members));
+        active.thread = new Thread(() -> decodeLoop(room.id(), active, frameMillis),
+                "Cinema4k-Decode-" + room.id());
+        active.thread.setDaemon(true);
+        sessions.put(room.id(), active);
+        active.thread.start();
 
-        ResourcePackServer.Pack pack = packsByRoom.get(room.id());
-        if (pack != null) {
-            for (Player p : members) {
-                p.playSound(p.getLocation(), pack.soundKey(), SoundCategory.MASTER, 1f, 1f);
+        active.tick = Bukkit.getScheduler().runTaskTimer(plugin, () -> tick(room.id(), active), 1L, 1L);
+    }
+
+    /** Runs every server tick on the main thread. Sets the wall's frame and starts the audio. */
+    private void tick(String roomId, Session session) {
+        if (sessions.get(roomId) != session) {
+            if (session.tick != null) {
+                session.tick.cancel();
             }
+            return;
+        }
+        FrameBuffer.Snapshot snapshot = session.buffer.latest();
+        if (snapshot == null) {
+            return;
+        }
+        session.wall.setCurrent(snapshot);
+        if (!session.audioStarted) {
+            session.audioStarted = true;
+            ResourcePackServer.Pack pack = packsByRoom.get(roomId);
+            if (pack == null) {
+                plugin.getLogger().warning("No audio pack ready for " + roomId + "; the movie plays without sound.");
+            } else {
+                for (Player p : session.members) {
+                    if (p.isOnline()) {
+                        p.playSound(p.getLocation(), pack.soundKey(), SoundCategory.MASTER, 1f, 1f);
+                    }
+                }
+            }
+        }
+        if (session.finished) {
+            stop(roomId);
         }
     }
 
@@ -147,7 +181,9 @@ public final class PlaybackService {
         if (session == null) {
             return;
         }
-        session.running = false;
+        if (session.tick != null) {
+            session.tick.cancel();
+        }
         session.stream.close();
         session.wall.remove();
     }
@@ -156,7 +192,9 @@ public final class PlaybackService {
         for (String id : List.copyOf(sessions.keySet())) {
             Session session = sessions.remove(id);
             if (session != null) {
-                session.running = false;
+                if (session.tick != null) {
+                    session.tick.cancel();
+                }
                 session.stream.close();
             }
         }
@@ -164,12 +202,12 @@ public final class PlaybackService {
         packs.close();
     }
 
-    private void decodeLoop(String roomId, FrameStream stream, FrameBuffer buffer, long frameMillis) {
+    private void decodeLoop(String roomId, Session session, long frameMillis) {
         long next = System.currentTimeMillis();
         try {
             byte[] frame;
-            while (sessions.containsKey(roomId) && (frame = stream.next()) != null) {
-                buffer.publish(frame);
+            while (sessions.containsKey(roomId) && (frame = session.stream.next()) != null) {
+                session.buffer.publish(frame);
                 next += frameMillis;
                 long wait = next - System.currentTimeMillis();
                 if (wait > 0) {
@@ -181,8 +219,8 @@ public final class PlaybackService {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        // The video ended or failed: remove the screen on the main thread.
-        Bukkit.getScheduler().runTask(plugin, () -> stop(roomId));
+        // The video ended or failed. The tick task removes the screen on the main thread.
+        session.finished = true;
     }
 
     private Path videoDir(Room room) {

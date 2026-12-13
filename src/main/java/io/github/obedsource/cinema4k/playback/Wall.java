@@ -29,15 +29,22 @@ public final class Wall {
 
     private final List<UUID> frames = new ArrayList<>();
     private final List<MapView> views = new ArrayList<>();
-    private final FrameBuffer buffer;
 
-    private Wall(FrameBuffer buffer) {
-        this.buffer = buffer;
+    /**
+     * The frame every tile draws this tick. The playback tick sets it once per tick, so all tiles
+     * show the same frame and the picture stays in sync across the whole wall.
+     */
+    private volatile FrameBuffer.Snapshot current;
+
+    private Wall() {
     }
 
-    /** Frame buffer that all tiles read from. Written by the decoding thread. */
-    public FrameBuffer buffer() {
-        return buffer;
+    public void setCurrent(FrameBuffer.Snapshot snapshot) {
+        this.current = snapshot;
+    }
+
+    FrameBuffer.Snapshot current() {
+        return current;
     }
 
     /**
@@ -49,8 +56,8 @@ public final class Wall {
      * @param rows       tiles down
      */
     public static Wall build(World world, int[] min, int[] max, BlockFace viewerSide,
-                             int cols, int rows, FrameBuffer buffer) {
-        Wall wall = new Wall(buffer);
+                             int cols, int rows) {
+        Wall wall = new Wall();
         boolean flatX = min[0] == max[0];
         int dx = viewerSide == BlockFace.EAST ? 1 : (viewerSide == BlockFace.WEST ? -1 : 0);
         int dz = viewerSide == BlockFace.SOUTH ? 1 : (viewerSide == BlockFace.NORTH ? -1 : 0);
@@ -77,7 +84,7 @@ public final class Wall {
                     view.removeRenderer(r);
                 }
                 view.setTrackingPosition(false);
-                view.addRenderer(new TileRenderer(buffer, cols * TILE, col * TILE, row * TILE));
+                view.addRenderer(new TileRenderer(wall, cols * TILE, col * TILE, row * TILE));
                 wall.views.add(view);
 
                 ItemStack map = new ItemStack(Material.FILLED_MAP);
@@ -110,15 +117,15 @@ public final class Wall {
 
     /** Draws one 128x128 tile from the frame buffer. Runs on the main thread from the map renderer. */
     static final class TileRenderer extends MapRenderer {
-        private final FrameBuffer buffer;
+        private final Wall wall;
         private final int frameWidth;
         private final int offsetX;
         private final int offsetY;
         private int lastVersion = -1;
 
-        TileRenderer(FrameBuffer buffer, int frameWidth, int offsetX, int offsetY) {
+        TileRenderer(Wall wall, int frameWidth, int offsetX, int offsetY) {
             super(false);
-            this.buffer = buffer;
+            this.wall = wall;
             this.frameWidth = frameWidth;
             this.offsetX = offsetX;
             this.offsetY = offsetY;
@@ -126,7 +133,7 @@ public final class Wall {
 
         @Override
         public void render(MapView map, MapCanvas canvas, org.bukkit.entity.Player player) {
-            FrameBuffer.Snapshot snap = buffer.latest();
+            FrameBuffer.Snapshot snap = wall.current();
             if (snap == null || snap.version() == lastVersion) {
                 return;
             }
@@ -135,7 +142,11 @@ public final class Wall {
             for (int y = 0; y < TILE; y++) {
                 int row = (offsetY + y) * frameWidth + offsetX;
                 for (int x = 0; x < TILE; x++) {
-                    canvas.setPixel(x, y, pixels[row + x]);
+                    byte value = pixels[row + x];
+                    // Only write pixels that changed: most of a frame is the same as the last one.
+                    if (canvas.getPixel(x, y) != value) {
+                        canvas.setPixel(x, y, value);
+                    }
                 }
             }
         }
