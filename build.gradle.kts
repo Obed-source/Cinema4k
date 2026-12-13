@@ -28,7 +28,7 @@ tasks {
     shadowJar {
         archiveClassifier.set("")
         relocate("com.github.retrooper.packetevents", "io.github.obedsource.cinema4k.libs.packetevents")
-        relocate("org.xerial", "io.github.obedsource.cinema4k.libs.sqlite")
+        relocate("org.sqlite", "io.github.obedsource.cinema4k.libs.sqlite")
     }
     build {
         dependsOn(shadowJar)
