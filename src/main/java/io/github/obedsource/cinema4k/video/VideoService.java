@@ -71,21 +71,24 @@ public final class VideoService {
             return new Job(Status.FAILED, "YouTube source is disabled in config.");
         }
 
-        Path out = outputDir(room.id());
-        deleteTree(out.toFile());
-        Path work = out.resolve("work");
-
-        Path source = YoutubeDownloader.download(
-                config.getString("video.ytdlp-path", "yt-dlp"),
-                url,
-                config.getInt("video.max-source-height", 1080),
-                work);
-
         WallValidator.Result wall = WallValidator.validate(room.corner1(), room.corner2(),
                 1, 1, 1, 1, Integer.MAX_VALUE, Integer.MAX_VALUE, false);
         if (!wall.valid()) {
             return new Job(Status.FAILED, "The room's screen is no longer valid.");
         }
+
+        Path out = outputDir(room.id());
+        deleteTree(out.toFile());
+        Path work = out.resolve("work");
+
+        // A small wall does not need a 1080p source: decoding 1080p costs several times more than 480p.
+        int sourceHeight = sourceHeightFor(wall.height() * WallValidator.MAP_PIXELS,
+                config.getInt("video.max-source-height", 1080));
+        Path source = YoutubeDownloader.download(
+                config.getString("video.ytdlp-path", "yt-dlp"),
+                url,
+                sourceHeight,
+                work);
 
         var options = new VideoPipeline.Options(
                 config.getString("video.ffmpeg-path", "ffmpeg"),
@@ -102,6 +105,19 @@ public final class VideoService {
         new VideoPipeline().prepare(kept, out, options);
         deleteTree(work.toFile());
         return new Job(Status.READY, null);
+    }
+
+    /**
+     * The smallest standard source height that is at least the wall's pixel height, never above {@code cap}.
+     * If the wall is taller than the cap allows, the cap is used.
+     */
+    static int sourceHeightFor(int wallPixelHeight, int cap) {
+        for (int standard : new int[] {360, 480, 720, 1080}) {
+            if (standard >= wallPixelHeight && standard <= cap) {
+                return standard;
+            }
+        }
+        return cap;
     }
 
     private static void deleteTree(File file) {
