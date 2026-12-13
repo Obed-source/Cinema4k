@@ -1,6 +1,9 @@
 plugins {
     `java`
-    id("com.github.johnrengelman.shadow") version "8.1.1"
+    id("com.gradleup.shadow") version "9.6.1"
+    // Compile against Paper's Mojang-mapped server classes (NMS packets for maps and the glyph screen).
+    // Nothing from it is shipped in the jar.
+    id("io.papermc.paperweight.userdev") version "2.0.0-beta.24"
 }
 
 group = "io.github.obedsource.cinema4k"
@@ -19,11 +22,13 @@ repositories {
 }
 
 dependencies {
-    compileOnly("io.papermc.paper:paper-api:1.21.4-R0.1-SNAPSHOT")
-    // Compile-only: the NMS map packets used by the fast playback path. Not shipped in the jar.
-    compileOnly("io.papermc.paper:paper-server:1.21.4-R0.1-SNAPSHOT")
+    // Paper API + server internals, compile-only. Paper 1.20.5+ runs with Mojang names, so the jar
+    // is not reobfuscated (see reobfArtifactConfiguration below).
+    paperweight.paperDevBundle("1.21.4-R0.1-SNAPSHOT")
     implementation("org.xerial:sqlite-jdbc:3.46.1.3")
 }
+
+paperweight.reobfArtifactConfiguration = io.papermc.paperweight.userdev.ReobfArtifactConfiguration.MOJANG_PRODUCTION
 
 tasks {
     shadowJar {
