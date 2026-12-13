@@ -15,12 +15,15 @@ video:
                         # maps: item frames with maps (palette colours). Glyph mode falls back to maps by itself
                         # if the server does not support it.
   glyph:
-    columns: 64         # tiles across (8 px each): 64 = 512 px. More = sharper picture, more bandwidth.
+    columns: 64         # glyphs across. The client draws every glyph each frame: keep this where client fps stay high.
+    glyph-pixels: 16    # texture size of each glyph: 16 = twice as sharp as 8, same glyph count and same bandwidth
     fps: 60             # playback rate in glyph mode (the source is resampled to it)
-    tiles: 4096         # size of the learned tile dictionary (up to 20992)
-    beam: 1             # 1 = fastest search, 2 = a little more accurate
-    skip-threshold: 768 # a tile whose thumbnail moved less than this keeps its glyph (no flicker, less data)
-    threads: 2          # encoding threads
+    tiles: 8192         # tiles per dictionary (up to 20992). More = closer match, larger pack, slower first play
+    scenes: 8           # one dictionary per part of the video, so tiles fit what is on screen
+    min-scene-seconds: 60
+    beam: 2             # 1 = fastest search, 2 = more accurate
+    skip-threshold: 300 # a tile whose thumbnail moved less than this keeps its glyph (no flicker, less data)
+    threads: 4          # encoding threads
     max-prepare-seconds: 300   # how long a start waits for the dictionary to be learned (first play only)
     flip: false         # turn the screen 180 degrees if it is seen from behind
     y-offset-rows: 0    # move the picture up (+) or down (-) by this many tile rows

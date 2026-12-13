@@ -118,6 +118,16 @@ to images the client already has:
    Each frame, `GlyphEncoder` picks the closest tile for every 8x8 block (tiles that barely moved
    keep their glyph), and only changed rows are sent, all in one bundle per viewer.
 
+Quality without more glyphs (the client draws every glyph each frame, so the glyph count is set by
+what the client can render):
+
+- **16x16 glyph textures** (`glyph-pixels: 16`): each glyph still covers 8x8 font units, so the
+  picture is twice as sharp in each direction with the same glyph count and bytes per frame.
+- **Perceptual matching**: tiles are compared in YCbCr with luma weighted 4x.
+- **One dictionary per scene** (`scenes`, `min-scene-seconds`): the video is split by time, each part
+  gets its own dictionary and font (`cinema4k:screen_<room>_s<n>`). The next one is loaded while the
+  current one plays; at the boundary every row is sent once with the new font.
+
 A 512x288 screen costs ~10 KB per frame at most (~0.6 MB/s at 60 fps) versus ~295 KB for maps.
 If the server internals differ (Spigot, changed packets), the room falls back to maps.
 

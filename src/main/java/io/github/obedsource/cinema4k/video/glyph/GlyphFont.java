@@ -17,8 +17,8 @@ public final class GlyphFont {
     public static final char SPACER = '!';
     /** Glyphs per row in the sheet. */
     public static final int SHEET_ROW = 64;
-    /** Glyph height in font units. Equal to the tile size, so 1 tile pixel = 1 font unit. */
-    public static final int HEIGHT = GlyphCodebook.TILE;
+    /** Glyph height in font units. A glyph texture of 8 or 16 px is drawn into these 8 units. */
+    public static final int HEIGHT = 8;
 
     private GlyphFont() {
     }

@@ -15,47 +15,56 @@ import java.util.stream.IntStream;
 import javax.imageio.ImageIO;
 
 /**
- * A dictionary of small full-colour tiles (8x8 RGB) learned from one video.
+ * A dictionary of small full-colour tiles learned from (part of) one video.
  *
  * <p>The tiles become glyphs of a resource-pack font. The client already has every tile, so a
- * frame travels as one character per tile instead of one byte per pixel. That is what lets the
- * picture reach 60 fps on a normal connection, in full colour and without dithering.
+ * frame travels as one character per tile instead of one byte per pixel.
  *
- * <p>The dictionary is a two-level tree: {@code tops} coarse clusters, each with {@code leavesPerTop}
- * tiles. Search compares a 48-value thumbnail of the tile (4x4 cells of 2x2 pixels) to pick the
- * branch and the best candidates, then the full 192 values to pick the tile. That keeps encoding
- * fast enough to run live.
+ * <p><b>Tile size.</b> A glyph always covers 8x8 font units on screen, but its texture can be 8x8 or
+ * 16x16 pixels. 16x16 doubles the sharpness in each direction with the same number of glyphs, so it
+ * costs the client and the network nothing extra.
+ *
+ * <p><b>Perceptual matching.</b> Tiles are compared in a luma-weighted YCbCr space (luma counts 4x
+ * more than colour in squared distance): the eye notices wrong brightness far more than wrong hue,
+ * so edges and faces come out sharper for the same dictionary size.
+ *
+ * <p><b>Search.</b> A two-level tree: {@code tops} coarse clusters, each with {@code leavesPerTop}
+ * tiles. A 48-value thumbnail (4x4 cells) picks the branch and three candidates, then the full tile
+ * picks the winner.
  */
 public final class GlyphCodebook {
 
-    public static final int TILE = 8;
-    /** Values per tile: 8 x 8 pixels x RGB. */
-    public static final int FULL = TILE * TILE * 3;
-    /** Values per thumbnail: 4 x 4 cells x RGB. */
+    /** Values per thumbnail: 4 x 4 cells x 3 channels. */
     public static final int LO = 4 * 4 * 3;
 
-    private static final int MAGIC = 0x43344743; // "C4GC"
+    private static final int MAGIC = 0x43344744; // "C4GD": version 2 (perceptual, any tile size)
 
+    private final int tile;
+    private final int full;
     private final int tops;
     private final int leavesPerTop;
-    /** size() x FULL, 0..255. */
-    private final int[] leaf;
+    /** size() x full, perceptual values. */
+    private final short[] leaf;
     /** size() x LO. */
     private final int[] leafLo;
     /** tops x LO. */
     private final int[] topLo;
 
-    private GlyphCodebook(int tops, int leavesPerTop, int[] leaf) {
+    private GlyphCodebook(int tile, int tops, int leavesPerTop, short[] leaf) {
+        this.tile = tile;
+        this.full = tile * tile * 3;
         this.tops = tops;
         this.leavesPerTop = leavesPerTop;
         this.leaf = leaf;
         int k = tops * leavesPerTop;
         this.leafLo = new int[k * LO];
-        int[] full = new int[FULL];
+        int[] f = new int[full];
         int[] lo = new int[LO];
         for (int i = 0; i < k; i++) {
-            System.arraycopy(leaf, i * FULL, full, 0, FULL);
-            thumbnail(full, lo);
+            for (int d = 0; d < full; d++) {
+                f[d] = leaf[i * full + d];
+            }
+            thumbnail(f, tile, lo);
             System.arraycopy(lo, 0, leafLo, i * LO, LO);
         }
         this.topLo = new int[tops * LO];
@@ -74,31 +83,91 @@ public final class GlyphCodebook {
         return tops * leavesPerTop;
     }
 
-    // ------------------------------------------------------------------ tiles
+    /** Pixels per side of a tile (8 or 16). */
+    public int tile() {
+        return tile;
+    }
 
-    /** Copies the 8x8 tile at tile column {@code tx}, row {@code ty} of an RGB frame into {@code out}. */
-    public static void extract(byte[] rgb, int width, int tx, int ty, int[] out) {
+    public int fullSize() {
+        return full;
+    }
+
+    // ------------------------------------------------------- colour space
+
+    /**
+     * RGB to the matching space: Y doubled (0..510), Cb and Cr signed. Squared distances then weigh
+     * brightness 4x more than colour.
+     */
+    static void toPerceptual(int r, int g, int b, int[] out, int o) {
+        int ys = 77 * r + 150 * g + 29 * b;          // 256 * Y
+        out[o] = ys >> 7;                             // 2 * Y
+        out[o + 1] = ((b << 8) - ys) * 144 >> 16;     // 0.564 * (B - Y)
+        out[o + 2] = ((r << 8) - ys) * 183 >> 16;     // 0.713 * (R - Y)
+    }
+
+    static int toRgb(int y2, int cb, int cr) {
+        double y = y2 / 2.0;
+        int r = clamp(y + 1.403 * cr);
+        int g = clamp(y - 0.344 * cb - 0.714 * cr);
+        int b = clamp(y + 1.773 * cb);
+        return (r << 16) | (g << 8) | b;
+    }
+
+    private static int clamp(double v) {
+        return v < 0 ? 0 : (v > 255 ? 255 : (int) Math.round(v));
+    }
+
+    // ------------------------------------------------------------- tiles
+
+    /** Copies the tile at tile column {@code tx}, row {@code ty} of an RGB frame, in matching space. */
+    public static void extract(byte[] rgb, int width, int tile, int tx, int ty, int[] out) {
         int o = 0;
-        int base = (ty * TILE * width + tx * TILE) * 3;
-        for (int y = 0; y < TILE; y++) {
+        int base = (ty * tile * width + tx * tile) * 3;
+        for (int y = 0; y < tile; y++) {
             int p = base + y * width * 3;
-            for (int i = 0; i < TILE * 3; i++) {
-                out[o++] = rgb[p + i] & 0xFF;
+            for (int x = 0; x < tile; x++, p += 3, o += 3) {
+                toPerceptual(rgb[p] & 0xFF, rgb[p + 1] & 0xFF, rgb[p + 2] & 0xFF, out, o);
             }
         }
     }
 
-    /** 4x4 grid of 2x2 averages of a full tile. */
-    public static void thumbnail(int[] full, int[] lo) {
+    /** 4x4 grid of cell averages of a tile. */
+    public static void thumbnail(int[] f, int tile, int[] lo) {
+        int cell = tile / 4;
+        int n = cell * cell;
         int o = 0;
         for (int cy = 0; cy < 4; cy++) {
             for (int cx = 0; cx < 4; cx++) {
-                int a = ((cy * 2) * TILE + cx * 2) * 3;
+                int s0 = 0;
+                int s1 = 0;
+                int s2 = 0;
+                for (int y = 0; y < cell; y++) {
+                    int p = ((cy * cell + y) * tile + cx * cell) * 3;
+                    for (int x = 0; x < cell; x++, p += 3) {
+                        s0 += f[p];
+                        s1 += f[p + 1];
+                        s2 += f[p + 2];
+                    }
+                }
+                lo[o++] = s0 / n;
+                lo[o++] = s1 / n;
+                lo[o++] = s2 / n;
+            }
+        }
+    }
+
+    /** Half-resolution copy of a 16x16 tile (8x8 cells of 2x2), used to train faster. */
+    static void halve(int[] f, int tile, int[] out) {
+        int half = tile / 2;
+        int o = 0;
+        for (int y = 0; y < half; y++) {
+            for (int x = 0; x < half; x++) {
+                int a = ((2 * y) * tile + 2 * x) * 3;
                 int b = a + 3;
-                int c = a + TILE * 3;
+                int c = a + tile * 3;
                 int d = c + 3;
                 for (int ch = 0; ch < 3; ch++) {
-                    lo[o++] = (full[a + ch] + full[b + ch] + full[c + ch] + full[d + ch]) >> 2;
+                    out[o++] = (f[a + ch] + f[b + ch] + f[c + ch] + f[d + ch]) >> 2;
                 }
             }
         }
@@ -113,13 +182,21 @@ public final class GlyphCodebook {
         return s;
     }
 
+    private static long dist(int[] a, short[] b, int bo, int n) {
+        long s = 0;
+        for (int i = 0; i < n; i++) {
+            int d = a[i] - b[bo + i];
+            s += d * d;
+        }
+        return s;
+    }
+
     /**
      * Index of the closest tile.
      *
      * @param beam how many coarse branches to search (1 is fastest, 2 is a little more accurate)
      */
-    public int nearest(int[] full, int[] lo, int beam) {
-        // 1. best coarse branches by thumbnail
+    public int nearest(int[] f, int[] lo, int beam) {
         int b1 = -1;
         int b2 = -1;
         int d1 = Integer.MAX_VALUE;
@@ -136,7 +213,6 @@ public final class GlyphCodebook {
                 b2 = t;
             }
         }
-        // 2. best 3 leaves by thumbnail inside those branches
         int c0 = -1;
         int c1 = -1;
         int c2 = -1;
@@ -165,18 +241,17 @@ public final class GlyphCodebook {
                 }
             }
         }
-        // 3. exact choice among the candidates
         int best = c0;
-        int bestD = dist(full, 0, leaf, c0 * FULL, FULL);
+        long bestD = dist(f, leaf, c0 * full, full);
         if (c1 >= 0) {
-            int d = dist(full, 0, leaf, c1 * FULL, FULL);
+            long d = dist(f, leaf, c1 * full, full);
             if (d < bestD) {
                 bestD = d;
                 best = c1;
             }
         }
         if (c2 >= 0) {
-            int d = dist(full, 0, leaf, c2 * FULL, FULL);
+            long d = dist(f, leaf, c2 * full, full);
             if (d < bestD) {
                 best = c2;
             }
@@ -184,48 +259,53 @@ public final class GlyphCodebook {
         return best;
     }
 
-    // --------------------------------------------------------------- training
+    // ----------------------------------------------------------- training
 
     /**
      * Learns a dictionary from sample tiles.
      *
-     * @param samples      n x FULL values, 0..255
-     * @param n            number of sample tiles
+     * @param samples      n x (tile*tile*3) RGB values, 0..255
      * @param tops         coarse clusters (for example 64)
-     * @param leavesPerTop tiles per coarse cluster (for example 64); tops * leavesPerTop is the glyph count
+     * @param leavesPerTop tiles per coarse cluster; tops * leavesPerTop is the glyph count
      */
-    public static GlyphCodebook train(byte[] samples, int n, int tops, int leavesPerTop, long seed) {
+    public static GlyphCodebook train(byte[] samples, int n, int tile, int tops, int leavesPerTop, long seed) {
         if (n <= 0) {
             throw new IllegalArgumentException("No sample tiles to learn from.");
         }
+        int full = tile * tile * 3;
+        // Training compares 8x8 versions: for 16x16 tiles that is 4x cheaper and nearly as good.
+        int proxyTile = Math.min(tile, 8);
+        int proxy = proxyTile * proxyTile * 3;
         Random random = new Random(seed);
 
-        // Thumbnails of every sample: the coarse level is trained and searched on them.
+        int[] fullP = new int[n * full];
+        int[] proxyP = new int[n * proxy];
         int[] lo = new int[n * LO];
         IntStream.range(0, n).parallel().forEach(i -> {
-            int[] full = new int[FULL];
-            int[] l = new int[LO];
-            for (int d = 0; d < FULL; d++) {
-                full[d] = samples[i * FULL + d] & 0xFF;
+            int[] f = new int[full];
+            int base = i * full;
+            for (int p = 0; p < full; p += 3) {
+                toPerceptual(samples[base + p] & 0xFF, samples[base + p + 1] & 0xFF, samples[base + p + 2] & 0xFF, f, p);
             }
-            thumbnail(full, l);
+            System.arraycopy(f, 0, fullP, base, full);
+            int[] l = new int[LO];
+            thumbnail(f, tile, l);
             System.arraycopy(l, 0, lo, i * LO, LO);
+            if (tile == proxyTile) {
+                System.arraycopy(f, 0, proxyP, i * proxy, proxy);
+            } else {
+                int[] h = new int[proxy];
+                halve(f, tile, h);
+                System.arraycopy(h, 0, proxyP, i * proxy, proxy);
+            }
         });
 
         // Coarse level: k-means on thumbnails over a subsample.
-        int coarseN = Math.min(n, 60_000);
-        int[] coarseIdx = sampleIndexes(n, coarseN, random);
-        int[] topCent = kmeans(lo, LO, coarseIdx, tops, 10, random);
+        int[] coarseIdx = sampleIndexes(n, Math.min(n, 60_000), random);
+        int[] topCent = kmeans(lo, LO, coarseIdx, tops, 10, random, null, 0);
 
-        // Assign every sample to its coarse cluster.
         int[] owner = new int[n];
         IntStream.range(0, n).parallel().forEach(i -> owner[i] = closest(lo, i * LO, topCent, tops, LO));
-
-        // Fine level: k-means on full tiles inside each coarse cluster.
-        int[] full = new int[n * FULL];
-        for (int i = 0; i < n * FULL; i++) {
-            full[i] = samples[i] & 0xFF;
-        }
         int[] counts = new int[tops];
         for (int o : owner) {
             counts[o]++;
@@ -239,28 +319,32 @@ public final class GlyphCodebook {
             members[owner[i]][fill[owner[i]]++] = i;
         }
 
-        int[] leaf = new int[tops * leavesPerTop * FULL];
+        // Fine level: k-means on 8x8 proxies inside each coarse cluster; the glyph is the mean of
+        // its members at full resolution.
+        short[] leaf = new short[tops * leavesPerTop * full];
         long[] seeds = new long[tops];
         for (int t = 0; t < tops; t++) {
             seeds[t] = random.nextLong();
         }
+        int cap = Math.max(leavesPerTop * 24, 1500);
         IntStream.range(0, tops).parallel().forEach(t -> {
             Random r = new Random(seeds[t]);
             int[] m = members[t];
             int[] cent;
             if (m.length == 0) {
-                // Empty branch: borrow random samples so every glyph is a real tile.
-                cent = new int[leavesPerTop * FULL];
+                cent = new int[leavesPerTop * full];
                 for (int j = 0; j < leavesPerTop; j++) {
-                    System.arraycopy(full, r.nextInt(n) * FULL, cent, j * FULL, FULL);
+                    System.arraycopy(fullP, r.nextInt(n) * full, cent, j * full, full);
                 }
             } else {
-                int[] idx = m.length > 20_000 ? sampleFrom(m, 20_000, r) : m;
-                cent = kmeans(full, FULL, idx, leavesPerTop, 8, r);
+                int[] idx = m.length > cap ? sampleFrom(m, cap, r) : m;
+                cent = kmeans(proxyP, proxy, idx, leavesPerTop, 7, r, fullP, full);
             }
-            System.arraycopy(cent, 0, leaf, t * leavesPerTop * FULL, leavesPerTop * FULL);
+            for (int d = 0; d < leavesPerTop * full; d++) {
+                leaf[t * leavesPerTop * full + d] = (short) cent[d];
+            }
         });
-        return new GlyphCodebook(tops, leavesPerTop, leaf);
+        return new GlyphCodebook(tile, tops, leavesPerTop, leaf);
     }
 
     private static int[] sampleIndexes(int n, int k, Random r) {
@@ -297,70 +381,93 @@ public final class GlyphCodebook {
         return best;
     }
 
-    /** Plain Lloyd k-means. Returns k x dims centroids (rounded ints). Empty clusters are re-seeded. */
-    private static int[] kmeans(int[] data, int dims, int[] idx, int k, int iterations, Random r) {
+    /**
+     * Lloyd k-means on {@code data}. If {@code outData} is given, the returned centroids are the means
+     * of the final clusters in that (higher resolution) space instead.
+     */
+    private static int[] kmeans(int[] data, int dims, int[] idx, int k, int iterations, Random r,
+                                int[] outData, int outDims) {
         int m = idx.length;
         int[] cent = new int[k * dims];
         for (int c = 0; c < k; c++) {
             System.arraycopy(data, idx[r.nextInt(m)] * dims, cent, c * dims, dims);
         }
         int[] assign = new int[m];
-        for (int it = 0; it < iterations; it++) {
+        for (int it = 0; it <= iterations; it++) {
             final int[] centNow = cent;
-            IntStream.range(0, m).parallel().forEach(i -> assign[i] = closest(data, idx[i] * dims, centNow, k, dims));
-            long[] sum = new long[k * dims];
-            int[] cnt = new int[k];
-            for (int i = 0; i < m; i++) {
-                int c = assign[i];
-                cnt[c]++;
-                int src = idx[i] * dims;
-                int dst = c * dims;
-                for (int d = 0; d < dims; d++) {
-                    sum[dst + d] += data[src + d];
+            if (m > 20_000) {
+                IntStream.range(0, m).parallel().forEach(i -> assign[i] = closest(data, idx[i] * dims, centNow, k, dims));
+            } else {
+                for (int i = 0; i < m; i++) {
+                    assign[i] = closest(data, idx[i] * dims, centNow, k, dims);
                 }
             }
-            int[] next = new int[k * dims];
-            for (int c = 0; c < k; c++) {
-                if (cnt[c] == 0) {
-                    System.arraycopy(data, idx[r.nextInt(m)] * dims, next, c * dims, dims);
-                } else {
-                    for (int d = 0; d < dims; d++) {
-                        next[c * dims + d] = (int) ((sum[c * dims + d] + cnt[c] / 2) / cnt[c]);
-                    }
-                }
+            if (it == iterations) {
+                break;
             }
-            cent = next;
+            cent = means(data, dims, idx, assign, k, r);
         }
-        return cent;
+        if (outData == null) {
+            return cent;
+        }
+        return means(outData, outDims, idx, assign, k, r);
     }
 
-    // ------------------------------------------------------------ persistence
+    private static int[] means(int[] data, int dims, int[] idx, int[] assign, int k, Random r) {
+        long[] sum = new long[k * dims];
+        int[] cnt = new int[k];
+        for (int i = 0; i < idx.length; i++) {
+            int c = assign[i];
+            cnt[c]++;
+            int src = idx[i] * dims;
+            int dst = c * dims;
+            for (int d = 0; d < dims; d++) {
+                sum[dst + d] += data[src + d];
+            }
+        }
+        int[] out = new int[k * dims];
+        for (int c = 0; c < k; c++) {
+            if (cnt[c] == 0) {
+                System.arraycopy(data, idx[r.nextInt(idx.length)] * dims, out, c * dims, dims);
+            } else {
+                for (int d = 0; d < dims; d++) {
+                    out[c * dims + d] = (int) Math.round((double) sum[c * dims + d] / cnt[c]);
+                }
+            }
+        }
+        return out;
+    }
+
+    // -------------------------------------------------------- persistence
 
     public void save(Path file) throws IOException {
         Files.createDirectories(file.getParent());
-        try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(file)))) {
+        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+        try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp)))) {
             out.writeInt(MAGIC);
-            out.writeInt(TILE);
+            out.writeInt(tile);
             out.writeInt(tops);
             out.writeInt(leavesPerTop);
-            for (int v : leaf) {
-                out.writeByte(v);
+            for (short v : leaf) {
+                out.writeShort(v);
             }
         }
+        Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
     public static GlyphCodebook load(Path file) throws IOException {
-        try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file)))) {
-            if (in.readInt() != MAGIC || in.readInt() != TILE) {
-                throw new IOException("Not a Cinema4k glyph codebook: " + file);
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file), 1 << 16))) {
+            if (in.readInt() != MAGIC) {
+                throw new IOException("Not a Cinema4k glyph dictionary (v2): " + file);
             }
+            int tile = in.readInt();
             int tops = in.readInt();
             int leaves = in.readInt();
-            int[] leaf = new int[tops * leaves * FULL];
+            short[] leaf = new short[tops * leaves * tile * tile * 3];
             for (int i = 0; i < leaf.length; i++) {
-                leaf[i] = in.readUnsignedByte();
+                leaf[i] = in.readShort();
             }
-            return new GlyphCodebook(tops, leaves, leaf);
+            return new GlyphCodebook(tile, tops, leaves, leaf);
         }
     }
 
@@ -371,22 +478,29 @@ public final class GlyphCodebook {
     public byte[] sheetPng(int perRow) throws IOException {
         int k = size();
         int rows = (k + perRow - 1) / perRow;
-        BufferedImage img = new BufferedImage(perRow * TILE, rows * TILE, BufferedImage.TYPE_INT_ARGB);
+        BufferedImage img = new BufferedImage(perRow * tile, rows * tile, BufferedImage.TYPE_INT_ARGB);
         for (int i = 0; i < k; i++) {
-            int gx = (i % perRow) * TILE;
-            int gy = (i / perRow) * TILE;
-            int o = i * FULL;
-            for (int y = 0; y < TILE; y++) {
-                for (int x = 0; x < TILE; x++) {
-                    int r = leaf[o++];
-                    int g = leaf[o++];
-                    int b = leaf[o++];
-                    img.setRGB(gx + x, gy + y, 0xFF000000 | (r << 16) | (g << 8) | b);
+            int gx = (i % perRow) * tile;
+            int gy = (i / perRow) * tile;
+            int o = i * full;
+            for (int y = 0; y < tile; y++) {
+                for (int x = 0; x < tile; x++, o += 3) {
+                    img.setRGB(gx + x, gy + y, 0xFF000000 | toRgb(leaf[o], leaf[o + 1], leaf[o + 2]));
                 }
             }
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ImageIO.write(img, "png", out);
         return out.toByteArray();
+    }
+
+    /** Renders tile {@code code} into an RGB image at (x, y); for previews and tests. */
+    public void draw(int code, int[] argbOut, int width, int x, int y) {
+        int o = code * full;
+        for (int ty = 0; ty < tile; ty++) {
+            for (int tx = 0; tx < tile; tx++, o += 3) {
+                argbOut[(y + ty) * width + x + tx] = toRgb(leaf[o], leaf[o + 1], leaf[o + 2]);
+            }
+        }
     }
 }

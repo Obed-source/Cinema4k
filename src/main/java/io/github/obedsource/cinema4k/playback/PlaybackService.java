@@ -101,6 +101,13 @@ public final class PlaybackService implements Listener {
         /** Read by the decoding thread; replaced by the main thread every few ticks. */
         volatile List<Player> viewers;
         Set<UUID> knownViewers = new HashSet<>();
+        // Glyph scenes: which dictionary (and font) is on screen, and the next one loading.
+        String roomId;
+        List<Path> scenes = List.of();
+        double sceneSeconds;
+        int fps;
+        int scene;
+        java.util.concurrent.CompletableFuture<GlyphCodebook> nextScene;
 
         Session(Wall wall, GlyphScreen glyph, GlyphEncoder encoder, FrameStream stream, List<Player> members,
                 PatchSender patches, List<Integer> mapIds) {
@@ -119,8 +126,15 @@ public final class PlaybackService implements Listener {
         }
     }
 
-    /** A room's tile dictionary and the grid it was learned for. */
-    private record GlyphAssets(GlyphCodebook book, int cols, int rows) {
+    /**
+     * A room's tile dictionaries: one per scene, each saved to {@code scenes[i]}. {@code first} is the
+     * first scene's dictionary, already in memory.
+     *
+     * @param tile         glyph texture size in pixels (8 or 16)
+     * @param sceneSeconds length of each scene; scene i starts at i * sceneSeconds
+     */
+    private record GlyphAssets(int cols, int rows, int tile, double sceneSeconds, List<Path> scenes,
+                               GlyphCodebook first) {
     }
 
     private final Plugin plugin;
@@ -203,13 +217,7 @@ public final class PlaybackService implements Listener {
                 Map<String, byte[]> extra = new LinkedHashMap<>();
                 if (glyphModeConfigured()) {
                     try {
-                        GlyphAssets assets = prepareGlyphs(room);
-                        String sheet = "screen_" + room.id();
-                        extra.put("assets/cinema4k/textures/font/" + sheet + ".png",
-                                assets.book().sheetPng(GlyphFont.SHEET_ROW));
-                        extra.put("assets/cinema4k/font/" + sheet + ".json",
-                                GlyphFont.fontJson("cinema4k", sheet, assets.book().size())
-                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        GlyphAssets assets = prepareGlyphs(room, extra);
                         glyphAssets.put(room.id(), assets);
                     } catch (Exception e) {
                         plugin.getLogger().log(Level.WARNING, "Cinema4k: could not prepare the glyph screen for "
@@ -241,26 +249,62 @@ public final class PlaybackService implements Listener {
         return new int[] {cols, rows};
     }
 
-    private GlyphAssets prepareGlyphs(Room room) throws IOException, InterruptedException {
-        Properties manifest = loadManifest(videoDir(room));
+    /**
+     * Learns (or loads from cache) one dictionary per scene and adds each scene's font to the pack.
+     * The video is cut into equal scenes of at least {@code min-scene-seconds}, at most {@code scenes}.
+     */
+    private GlyphAssets prepareGlyphs(Room room, Map<String, byte[]> packFiles) throws IOException, InterruptedException {
+        Path dir = videoDir(room);
+        Properties manifest = loadManifest(dir);
         int[] grid = glyphGrid(Integer.parseInt(manifest.getProperty("width")),
                 Integer.parseInt(manifest.getProperty("height")));
-        int w = grid[0] * GlyphCodebook.TILE;
-        int h = grid[1] * GlyphCodebook.TILE;
+        int tile = config().getInt("video.glyph.glyph-pixels", 16) >= 16 ? 16 : 8;
+        int w = grid[0] * tile;
+        int h = grid[1] * tile;
         int tops = 64;
-        int leaves = Math.max(1, Math.min(GlyphFont.maxGlyphs(), config().getInt("video.glyph.tiles", 4096)) / tops);
-        Path cache = videoDir(room).resolve("glyph").resolve("codebook-" + w + "x" + h + "-" + (tops * leaves) + ".bin");
-        if (Files.exists(cache)) {
-            return new GlyphAssets(GlyphCodebook.load(cache), grid[0], grid[1]);
-        }
+        int leaves = Math.max(1, Math.min(GlyphFont.maxGlyphs(), config().getInt("video.glyph.tiles", 8192)) / tops);
+
+        // Scene split. The duration comes from the audio segments written when the video was processed.
+        double duration = Integer.parseInt(manifest.getProperty("audio-segments", "0"))
+                * Double.parseDouble(manifest.getProperty("segment-seconds", "5"));
+        int maxScenes = Math.max(1, config().getInt("video.glyph.scenes", 8));
+        double minScene = Math.max(10, config().getDouble("video.glyph.min-scene-seconds", 60));
+        int count = duration <= 0 ? 1 : (int) Math.max(1, Math.min(maxScenes, Math.ceil(duration / minScene)));
+        double sceneSeconds = duration <= 0 ? Double.MAX_VALUE : duration / count;
+
         boolean crop = Boolean.parseBoolean(manifest.getProperty("crop", "false"));
-        String scale = VideoPipeline.scaleFilter(w, h, crop);
-        GlyphCodebook book = GlyphTrainer.train(Path.of(manifest.getProperty("source")),
-                new GlyphTrainer.Settings(config().getString("video.ffmpeg-path", "ffmpeg"), w, h, scale,
-                        tops, leaves, 150_000),
-                plugin.getLogger());
-        book.save(cache);
-        return new GlyphAssets(book, grid[0], grid[1]);
+        GlyphTrainer.Settings settings = new GlyphTrainer.Settings(
+                config().getString("video.ffmpeg-path", "ffmpeg"), w, h, tile,
+                VideoPipeline.scaleFilter(w, h, crop), tops, leaves, tile == 16 ? 40_000 : 120_000);
+        Path source = Path.of(manifest.getProperty("source"));
+
+        List<Path> scenes = new ArrayList<>(count);
+        GlyphCodebook first = null;
+        for (int i = 0; i < count; i++) {
+            Path cache = dir.resolve("glyph").resolve("v2-" + w + "x" + h + "-g" + tile + "-" + (tops * leaves)
+                    + "-scene" + i + "of" + count + ".bin");
+            GlyphCodebook book;
+            if (Files.exists(cache)) {
+                book = GlyphCodebook.load(cache);
+            } else {
+                double start = count == 1 ? 0 : i * sceneSeconds;
+                double length = (count == 1 || i == count - 1) ? -1 : sceneSeconds;
+                book = GlyphTrainer.train(source, settings, start, length,
+                        "room " + room.id() + " scene " + (i + 1) + "/" + count, plugin.getLogger());
+                book.save(cache);
+            }
+            String name = GlyphScreen.fontName(room.id(), i);
+            packFiles.put("assets/cinema4k/textures/font/" + name + ".png", book.sheetPng(GlyphFont.SHEET_ROW));
+            packFiles.put("assets/cinema4k/font/" + name + ".json",
+                    GlyphFont.fontJson("cinema4k", name, book.size()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            scenes.add(cache);
+            if (i == 0) {
+                first = book;
+            }
+        }
+        plugin.getLogger().info("Cinema4k glyphs: room " + room.id() + " has " + count + " scene dictionaries of "
+                + (tops * leaves) + " tiles, " + tile + "x" + tile + " px each.");
+        return new GlyphAssets(grid[0], grid[1], tile, sceneSeconds, List.copyOf(scenes), first);
     }
 
     private static List<Path> audioSegments(Path audioDir) throws IOException {
@@ -350,7 +394,7 @@ public final class PlaybackService implements Listener {
         GlyphScreen screen;
         try {
             screen = GlyphScreen.build(world, min, max, side, assets.cols(), assets.rows(),
-                    GlyphScreen.fontKey(room.id()),
+                    GlyphScreen.fontKey(room.id(), 0),
                     config().getBoolean("video.glyph.flip", false),
                     config().getDouble("video.glyph.y-offset-rows", 0.0),
                     members.stream().filter(Player::isOnline).findFirst().orElse(null));
@@ -362,8 +406,8 @@ public final class PlaybackService implements Listener {
             return null;
         }
         int fps = Math.max(1, config().getInt("video.glyph.fps", 60));
-        int w = assets.cols() * GlyphCodebook.TILE;
-        int h = assets.rows() * GlyphCodebook.TILE;
+        int w = assets.cols() * assets.tile();
+        int h = assets.rows() * assets.tile();
         FrameStream stream;
         try {
             stream = new FrameStream(ffmpeg, source, 0, w, h, fps, crop, true);
@@ -371,13 +415,21 @@ public final class PlaybackService implements Listener {
             members.forEach(p -> messages.send(p, "video.failed", "%reason%", "ffmpeg did not start"));
             return null;
         }
-        GlyphEncoder encoder = new GlyphEncoder(assets.book(), assets.cols(), assets.rows(),
+        GlyphEncoder encoder = new GlyphEncoder(assets.first(), assets.cols(), assets.rows(),
                 config().getInt("video.glyph.beam", 1),
                 config().getInt("video.glyph.skip-threshold", 768),
                 Math.max(1, config().getInt("video.glyph.threads", Math.max(1, Runtime.getRuntime().availableProcessors() / 2))));
         plugin.getLogger().info("Cinema4k: room " + room.id() + " plays in glyph mode, " + assets.cols() + "x"
-                + assets.rows() + " tiles (" + w + "x" + h + " px) at " + fps + " fps.");
-        return new Session(null, screen, encoder, stream, List.copyOf(members), null, List.of());
+                + assets.rows() + " glyphs (" + w + "x" + h + " px) at " + fps + " fps, "
+                + assets.scenes().size() + " scene(s).");
+        Session session = new Session(null, screen, encoder, stream, List.copyOf(members), null, List.of());
+        session.roomId = room.id();
+        session.scenes = assets.scenes();
+        session.sceneSeconds = assets.sceneSeconds();
+        session.fps = fps;
+        session.scene = 0;
+        session.nextScene = prefetchScene(session, 1);
+        return session;
     }
 
     private Session startMaps(Room room, Collection<Player> members, World world, int[] min, int[] max,
@@ -622,7 +674,7 @@ public final class PlaybackService implements Listener {
                 session.finished = true;
                 return;
             }
-            previous = showFrame(session, null, published++);
+            previous = showFrame(session, null, published++, 0);
             session.firstFrameNanos = System.nanoTime();
             while (session.t0 == 0 && sessions.get(roomId) == session) {
                 LockSupport.parkNanos(20_000_000L);
@@ -649,7 +701,7 @@ public final class PlaybackService implements Listener {
                             + " Lower the fps or the screen size.");
                 }
                 sleepUntil(due);
-                previous = showFrame(session, previous, published++);
+                previous = showFrame(session, previous, published++, index - 1);
             }
         } catch (Throwable t) {
             // Any failure here would otherwise stop the thread silently and freeze the wall.
@@ -665,12 +717,13 @@ public final class PlaybackService implements Listener {
     }
 
     /** Encodes and sends the frame most recently read. Returns what the maps path diffs against next. */
-    private byte[] showFrame(Session session, byte[] previous, long published) {
+    private byte[] showFrame(Session session, byte[] previous, long published, long frameIndex) {
         session.shown.incrementAndGet();
         if (session.glyphMode()) {
             long start = System.nanoTime();
+            switchSceneIfNeeded(session, frameIndex);
             boolean[] changed = session.encoder.encode(session.stream.rgb());
-            session.glyph.update(changed, session.encoder::rowText);
+            session.glyph.update(changed, session.encoder::rowText, GlyphScreen.fontKey(session.roomId, session.scene));
             long encoded = System.nanoTime();
             session.encodeNanos.addAndGet(encoded - start);
             pushGlyphs(session);
@@ -700,6 +753,52 @@ public final class PlaybackService implements Listener {
             }
         }
         session.glyph.push(ready);
+    }
+
+    /**
+     * At a scene boundary: swap in that scene's dictionary (prefetched while the previous scene
+     * played) and its font. The encoder then sends every row once with the new font.
+     */
+    private void switchSceneIfNeeded(Session session, long frameIndex) {
+        if (session.scenes.size() <= 1) {
+            return;
+        }
+        double t = frameIndex / (double) session.fps;
+        int wanted = (int) Math.min(session.scenes.size() - 1, Math.floor(t / session.sceneSeconds));
+        if (wanted == session.scene) {
+            return;
+        }
+        GlyphCodebook book = null;
+        try {
+            if (wanted == session.scene + 1 && session.nextScene != null) {
+                book = session.nextScene.join();
+            }
+            if (book == null) {
+                book = GlyphCodebook.load(session.scenes.get(wanted));
+            }
+        } catch (Exception e) {
+            plugin.getLogger().log(Level.WARNING, "Cinema4k: could not load scene " + wanted + "; keeping scene "
+                    + session.scene + ".", e);
+            session.sceneSeconds = Double.MAX_VALUE; // stop retrying every frame
+            return;
+        }
+        session.encoder.setBook(book);
+        session.scene = wanted;
+        session.nextScene = prefetchScene(session, wanted + 1);
+    }
+
+    private java.util.concurrent.CompletableFuture<GlyphCodebook> prefetchScene(Session session, int index) {
+        if (index >= session.scenes.size()) {
+            return null;
+        }
+        Path file = session.scenes.get(index);
+        return java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+            try {
+                return GlyphCodebook.load(file);
+            } catch (IOException e) {
+                return null;
+            }
+        });
     }
 
     private static Properties loadManifest(Path dir) throws IOException {

@@ -5,42 +5,50 @@ import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
 /**
- * Learns a video's tile dictionary straight from its source file.
+ * Learns a tile dictionary straight from the source file, for the whole video or one scene.
  *
- * <p>Only keyframes are decoded ({@code -skip_frame nokey}), so even a two-hour film is sampled
- * from start to end in well under a minute. Tiles are kept with reservoir sampling, so memory stays
- * fixed whatever the length.
+ * <p>Only keyframes are decoded ({@code -skip_frame nokey}), so sampling is fast. Tiles are kept with
+ * reservoir sampling, so memory stays fixed whatever the length.
  */
 public final class GlyphTrainer {
 
     private GlyphTrainer() {
     }
 
-    public record Settings(String ffmpeg, int width, int height, String scaleFilter,
+    /**
+     * @param tile       glyph texture size in pixels (8 or 16)
+     * @param maxSamples tiles kept for training
+     */
+    public record Settings(String ffmpeg, int width, int height, int tile, String scaleFilter,
                            int tops, int leavesPerTop, int maxSamples) {
     }
 
-    public static GlyphCodebook train(Path source, Settings s, Logger log) throws IOException, InterruptedException {
-        int tilesX = s.width() / GlyphCodebook.TILE;
-        int tilesY = s.height() / GlyphCodebook.TILE;
-        byte[] reservoir = new byte[s.maxSamples() * GlyphCodebook.FULL];
-        Random random = new Random(0x4B1D);
+    /**
+     * @param startSeconds  where the scene starts
+     * @param lengthSeconds scene length, or a negative value for "to the end"
+     */
+    public static GlyphCodebook train(Path source, Settings s, double startSeconds, double lengthSeconds,
+                                      String label, Logger log) throws IOException, InterruptedException {
+        int tile = s.tile();
+        int full = tile * tile * 3;
+        int tilesX = s.width() / tile;
+        int tilesY = s.height() / tile;
+        byte[] reservoir = new byte[s.maxSamples() * full];
+        Random random = new Random(0x4B1D ^ Double.doubleToLongBits(startSeconds));
         long seen = 0;
         int frames = 0;
 
-        // Keyframes first; short or keyframe-poor sources fall back to 2 frames per second.
-        List<List<String>> attempts = List.of(
-                command(s, source, true),
-                command(s, source, false));
-        for (List<String> cmd : attempts) {
+        // Keyframes first; short or keyframe-poor scenes fall back to 2 frames per second.
+        for (boolean keyframesOnly : new boolean[] {true, false}) {
+            List<String> cmd = command(s, source, keyframesOnly, startSeconds, lengthSeconds);
             Process process = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.DISCARD).start();
             byte[] rgb = new byte[s.width() * s.height() * 3];
-            int[] tile = new int[GlyphCodebook.FULL];
             try (InputStream in = process.getInputStream()) {
                 while (readFully(in, rgb)) {
                     frames++;
@@ -49,10 +57,10 @@ public final class GlyphTrainer {
                             long slot = seen < s.maxSamples() ? seen : (long) (random.nextDouble() * (seen + 1));
                             seen++;
                             if (slot < s.maxSamples()) {
-                                GlyphCodebook.extract(rgb, s.width(), tx, ty, tile);
-                                int o = (int) slot * GlyphCodebook.FULL;
-                                for (int i = 0; i < GlyphCodebook.FULL; i++) {
-                                    reservoir[o + i] = (byte) tile[i];
+                                int o = (int) slot * full;
+                                int base = (ty * tile * s.width() + tx * tile) * 3;
+                                for (int y = 0; y < tile; y++) {
+                                    System.arraycopy(rgb, base + y * s.width() * 3, reservoir, o + y * tile * 3, tile * 3);
                                 }
                             }
                         }
@@ -68,18 +76,24 @@ public final class GlyphTrainer {
             }
         }
         int n = (int) Math.min(seen, s.maxSamples());
-        log.info("Cinema4k glyphs: learning " + (s.tops() * s.leavesPerTop()) + " tiles from " + n
-                + " samples (" + frames + " frames).");
         long start = System.nanoTime();
-        GlyphCodebook book = GlyphCodebook.train(reservoir, n, s.tops(), s.leavesPerTop(), 42L);
-        log.info("Cinema4k glyphs: dictionary ready in " + (System.nanoTime() - start) / 1_000_000L + " ms.");
+        GlyphCodebook book = GlyphCodebook.train(reservoir, n, tile, s.tops(), s.leavesPerTop(), 42L);
+        log.info("Cinema4k glyphs: " + label + ": " + book.size() + " tiles of " + tile + "x" + tile + " px from "
+                + n + " samples (" + frames + " frames) in " + (System.nanoTime() - start) / 1_000_000L + " ms.");
         return book;
     }
 
-    private static List<String> command(Settings s, Path source, boolean keyframesOnly) {
+    private static List<String> command(Settings s, Path source, boolean keyframesOnly,
+                                        double startSeconds, double lengthSeconds) {
         List<String> cmd = new ArrayList<>(List.of(s.ffmpeg(), "-hide_banner", "-loglevel", "error", "-threads", "0"));
         if (keyframesOnly) {
             cmd.addAll(List.of("-skip_frame", "nokey"));
+        }
+        if (startSeconds > 0) {
+            cmd.addAll(List.of("-ss", String.format(Locale.ROOT, "%.3f", startSeconds)));
+        }
+        if (lengthSeconds > 0) {
+            cmd.addAll(List.of("-t", String.format(Locale.ROOT, "%.3f", lengthSeconds)));
         }
         cmd.addAll(List.of("-i", source.toString(), "-an",
                 "-vf", s.scaleFilter() + (keyframesOnly ? "" : ",fps=2") + ",format=rgb24",

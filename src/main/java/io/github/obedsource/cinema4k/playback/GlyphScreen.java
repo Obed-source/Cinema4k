@@ -141,12 +141,12 @@ public final class GlyphScreen {
     }
 
     /** Sets the text of the rows that changed. Playback thread only. */
-    public void update(boolean[] changed, java.util.function.IntFunction<String> rowText) {
+    public void update(boolean[] changed, java.util.function.IntFunction<String> rowText, Key font) {
         for (int r = 0; r < rows.length; r++) {
             if (!changed[r]) {
                 continue;
             }
-            rows[r].text(Component.text(rowText.apply(r)).font(font));
+            rows[r].text(Component.text(rowText.apply(r)).font(font != null ? font : this.font));
             Object packet = GlyphPackets.dirty(rows[r]);
             if (packet != null) {
                 rowPacket[r] = packet;
@@ -239,8 +239,12 @@ public final class GlyphScreen {
         static final int TILE = 8;
     }
 
-    /** For callers that want the font of a room. */
-    public static Key fontKey(String roomId) {
-        return Key.key("cinema4k", "screen_" + roomId);
+    /** Font (and sheet) name of a room's scene. */
+    public static String fontName(String roomId, int scene) {
+        return "screen_" + roomId + "_s" + scene;
+    }
+
+    public static Key fontKey(String roomId, int scene) {
+        return Key.key("cinema4k", fontName(roomId, scene));
     }
 }
