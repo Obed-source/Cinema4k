@@ -32,12 +32,16 @@ public final class VideoPipeline {
 
     /** ffmpeg filter that fits the source into the screen size and sets the frame rate. */
     static String filter(int width, int height, int fps, boolean crop) {
-        String scale = crop
+        return scaleFilter(width, height, crop) + ",fps=" + fps + ",format=rgb24";
+    }
+
+    /** Fits the source into width x height: crop to fill, or letterbox with black bars. */
+    public static String scaleFilter(int width, int height, boolean crop) {
+        return crop
                 ? "scale=" + width + ":" + height + ":force_original_aspect_ratio=increase,crop="
                         + width + ":" + height
                 : "scale=" + width + ":" + height + ":force_original_aspect_ratio=decrease,pad="
                         + width + ":" + height + ":(ow-iw)/2:(oh-ih)/2:black";
-        return scale + ",fps=" + fps + ",format=rgb24";
     }
 
     /**

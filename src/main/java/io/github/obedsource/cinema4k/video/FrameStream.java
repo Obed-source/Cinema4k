@@ -47,6 +47,11 @@ public final class FrameStream implements AutoCloseable {
         return VideoPipeline.readFully(in, rgb);
     }
 
+    /** The raw RGB of the frame most recently read with {@link #read()}. Reused between reads. */
+    public byte[] rgb() {
+        return rgb;
+    }
+
     /** Converts the frame most recently read with {@link #read()} into palette indexes. */
     public byte[] dither() {
         return ordered

@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -17,6 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
@@ -27,6 +29,7 @@ import org.bukkit.Location;
 import org.bukkit.SoundCategory;
 import org.bukkit.World;
 import org.bukkit.block.BlockFace;
+import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -39,26 +42,36 @@ import org.bukkit.scheduler.BukkitTask;
 import io.github.obedsource.cinema4k.lang.Messages;
 import io.github.obedsource.cinema4k.room.Room;
 import io.github.obedsource.cinema4k.video.FrameStream;
+import io.github.obedsource.cinema4k.video.VideoPipeline;
+import io.github.obedsource.cinema4k.video.glyph.GlyphCodebook;
+import io.github.obedsource.cinema4k.video.glyph.GlyphEncoder;
+import io.github.obedsource.cinema4k.video.glyph.GlyphFont;
+import io.github.obedsource.cinema4k.video.glyph.GlyphTrainer;
 
 /**
  * Plays a room's video on its wall and its audio through a resource pack.
  *
- * <p>Sync model: one clock per playback. Frame i is due at start + i / fps. The decoding thread
- * publishes frames on that clock and skips any it is behind on.
+ * <p><b>Clock.</b> One clock per playback, shared by picture and sound. The first frame is shown and
+ * held still for {@code audio.start-delay-ms} (the client absorbs the cost of the new screen while
+ * nothing moves). Then the sound is played and that instant becomes {@code t0}. Frame i is due at
+ * {@code t0 + audio.offset-ms + i / fps}. A player whose pack loads late hears the audio from the
+ * next segment boundary, in sync, instead of from the beginning.
  *
- * <p>Two ways to get pixels to players:
+ * <p><b>Picture.</b> Two modes:
  * <ul>
- *   <li>NMS (when available): the decoding thread sends patches of the changed area straight to
- *       each viewer. No renderer is attached to the maps, so Minecraft's item frame sync cannot
- *       overwrite them.</li>
- *   <li>Bukkit fallback: the main thread sends whole changed tiles with {@code Player.sendMap},
- *       once per tick (at most 20 per second).</li>
+ *   <li>{@code glyphs} (default): the video is drawn with text displays whose font is a tile
+ *       dictionary learned from the video and shipped in the room's resource pack. A frame costs a
+ *       few bytes per 8x8 tile, so 60 fps fits a normal connection, in full colour.</li>
+ *   <li>{@code maps}: item frames with maps. NMS patches from the decoding thread, or the Bukkit
+ *       {@code sendMap} fallback at about 20 fps.</li>
  * </ul>
  */
 public final class PlaybackService implements Listener {
 
     private static final class Session {
-        final Wall wall;
+        final Wall wall;                // maps mode only
+        final GlyphScreen glyph;        // glyph mode only
+        final GlyphEncoder encoder;     // glyph mode only
         final FrameBuffer buffer = new FrameBuffer();
         final FrameStream stream;
         final List<Integer> mapIds;
@@ -67,9 +80,11 @@ public final class PlaybackService implements Listener {
         /** The last frame each viewer has. Missing = the viewer still needs the whole frame. */
         final Map<UUID, byte[]> lastFrames = new ConcurrentHashMap<>();
         final AtomicLong sendNanos = new AtomicLong();
+        final AtomicLong encodeNanos = new AtomicLong();
         final AtomicLong sentBytes = new AtomicLong();
         final AtomicLong skipped = new AtomicLong();
         final AtomicLong notReady = new AtomicLong();
+        final AtomicLong shown = new AtomicLong();
         /** Players who already got the room's sound. A sound is only played after their pack loaded. */
         final Set<UUID> audioPlayed = ConcurrentHashMap.newKeySet();
         boolean warnedSlow;
@@ -78,19 +93,34 @@ public final class PlaybackService implements Listener {
         int ticks;
         long lastSent;
         boolean audioStarted;
+        /** Set by the decoding thread once frame 0 is on the wall. */
+        volatile long firstFrameNanos;
+        /** The shared clock: the instant the sound was started. 0 until then. */
+        volatile long t0;
         volatile boolean finished;
-        /** Read by the decoding thread (NMS path); replaced by the main thread every few ticks. */
+        /** Read by the decoding thread; replaced by the main thread every few ticks. */
         volatile List<Player> viewers;
         Set<UUID> knownViewers = new HashSet<>();
 
-        Session(Wall wall, FrameStream stream, List<Player> members, PatchSender patches, List<Integer> mapIds) {
+        Session(Wall wall, GlyphScreen glyph, GlyphEncoder encoder, FrameStream stream, List<Player> members,
+                PatchSender patches, List<Integer> mapIds) {
             this.wall = wall;
+            this.glyph = glyph;
+            this.encoder = encoder;
             this.stream = stream;
             this.startMembers = members;
             this.patches = patches;
             this.mapIds = mapIds;
             this.viewers = members;
         }
+
+        boolean glyphMode() {
+            return glyph != null;
+        }
+    }
+
+    /** A room's tile dictionary and the grid it was learned for. */
+    private record GlyphAssets(GlyphCodebook book, int cols, int rows) {
     }
 
     private final Plugin plugin;
@@ -102,10 +132,12 @@ public final class PlaybackService implements Listener {
         return t;
     });
     private final Map<String, ResourcePackServer.Pack> packsByRoom = new ConcurrentHashMap<>();
+    private final Map<String, Future<?>> packJobs = new ConcurrentHashMap<>();
+    private final Map<String, GlyphAssets> glyphAssets = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private volatile Function<String, Collection<Player>> memberSource = id -> List.of();
 
-    /** Players whose audio pack is loaded on their client right now. */
+    /** Players whose room pack is loaded on their client right now. */
     private final Set<UUID> packLoaded = ConcurrentHashMap.newKeySet();
 
     public PlaybackService(Plugin plugin, Messages messages, ResourcePackServer packs) {
@@ -115,9 +147,17 @@ public final class PlaybackService implements Listener {
         Bukkit.getPluginManager().registerEvents(this, plugin);
     }
 
+    private FileConfiguration config() {
+        return plugin.getConfig();
+    }
+
+    private boolean glyphModeConfigured() {
+        return "glyphs".equalsIgnoreCase(config().getString("video.mode", "glyphs"));
+    }
+
     /**
-     * Logs every pack status change so it is visible why sound does or does not play. When a player's
-     * pack finishes loading during a movie, their sound starts right away.
+     * Logs every pack status change. When a player's pack finishes loading during a movie, the
+     * screen appears for them on the next frame, and their sound joins at the next segment boundary.
      */
     @EventHandler
     public void onPackStatus(PlayerResourcePackStatusEvent event) {
@@ -130,15 +170,11 @@ public final class PlaybackService implements Listener {
         packLoaded.add(player.getUniqueId());
         for (Map.Entry<String, Session> entry : sessions.entrySet()) {
             Session session = entry.getValue();
-            if (!session.audioStarted || session.audioPlayed.contains(player.getUniqueId())
+            if (session.t0 == 0 || session.audioPlayed.contains(player.getUniqueId())
                     || !session.viewers.contains(player)) {
                 continue;
             }
-            ResourcePackServer.Pack pack = packsByRoom.get(entry.getKey());
-            if (pack != null) {
-                session.audioPlayed.add(player.getUniqueId());
-                player.playSound(player.getLocation(), pack.soundKey(), SoundCategory.MASTER, 1f, 1f);
-            }
+            joinAudioLate(entry.getKey(), session, player);
         }
     }
 
@@ -147,37 +183,122 @@ public final class PlaybackService implements Listener {
         this.memberSource = source;
     }
 
-    /** Builds the room's audio pack in the background, then sends it to everyone in the room. */
+    // ------------------------------------------------------------------ pack
+
+    /**
+     * Builds the room's pack in the background, then sends it to everyone in the room. In glyph mode
+     * the pack also carries the video's tile font; the dictionary is learned on the first play and
+     * cached next to the video.
+     */
     public void sendPack(Room room, Collection<Player> members) {
-        Path audio = videoDir(room).resolve("audio").resolve("full.ogg");
+        Path dir = videoDir(room);
+        Path audio = dir.resolve("audio").resolve("full.ogg");
         if (!Files.exists(audio)) {
             members.forEach(p -> messages.send(p, "video.not-ready"));
             return;
         }
-        background.submit(() -> {
+        List<Player> targets = List.copyOf(members);
+        Future<?> job = background.submit(() -> {
             try {
-                ResourcePackServer.Pack pack = packs.publish(room.id(), audio);
+                Map<String, byte[]> extra = new LinkedHashMap<>();
+                if (glyphModeConfigured()) {
+                    try {
+                        GlyphAssets assets = prepareGlyphs(room);
+                        String sheet = "screen_" + room.id();
+                        extra.put("assets/cinema4k/textures/font/" + sheet + ".png",
+                                assets.book().sheetPng(GlyphFont.SHEET_ROW));
+                        extra.put("assets/cinema4k/font/" + sheet + ".json",
+                                GlyphFont.fontJson("cinema4k", sheet, assets.book().size())
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        glyphAssets.put(room.id(), assets);
+                    } catch (Exception e) {
+                        plugin.getLogger().log(Level.WARNING, "Cinema4k: could not prepare the glyph screen for "
+                                + room.id() + "; this room will use maps.", e);
+                        glyphAssets.remove(room.id());
+                    }
+                }
+                List<Path> segments = audioSegments(dir.resolve("audio"));
+                ResourcePackServer.Pack pack = packs.publish(room.id(), audio, segments, extra);
                 packsByRoom.put(room.id(), pack);
                 Bukkit.getScheduler().runTask(plugin, () -> {
-                    for (Player p : members) {
-                        p.setResourcePack(pack.url(), pack.sha1(), true);
+                    for (Player p : targets) {
+                        if (p.isOnline()) {
+                            p.setResourcePack(pack.url(), pack.sha1(), true);
+                        }
                     }
                 });
             } catch (IOException e) {
-                plugin.getLogger().warning("Could not publish the audio pack for " + room.id() + ": " + e);
+                plugin.getLogger().warning("Could not publish the pack for " + room.id() + ": " + e);
             }
         });
+        packJobs.put(room.id(), job);
     }
+
+    /** Glyph grid for a wall: the configured columns, and rows that keep the wall's shape. */
+    private int[] glyphGrid(int wallPixelW, int wallPixelH) {
+        int cols = Math.max(8, config().getInt("video.glyph.columns", 64));
+        int rows = Math.max(1, (int) Math.round(cols * (double) wallPixelH / wallPixelW));
+        return new int[] {cols, rows};
+    }
+
+    private GlyphAssets prepareGlyphs(Room room) throws IOException, InterruptedException {
+        Properties manifest = loadManifest(videoDir(room));
+        int[] grid = glyphGrid(Integer.parseInt(manifest.getProperty("width")),
+                Integer.parseInt(manifest.getProperty("height")));
+        int w = grid[0] * GlyphCodebook.TILE;
+        int h = grid[1] * GlyphCodebook.TILE;
+        int tops = 64;
+        int leaves = Math.max(1, Math.min(GlyphFont.maxGlyphs(), config().getInt("video.glyph.tiles", 4096)) / tops);
+        Path cache = videoDir(room).resolve("glyph").resolve("codebook-" + w + "x" + h + "-" + (tops * leaves) + ".bin");
+        if (Files.exists(cache)) {
+            return new GlyphAssets(GlyphCodebook.load(cache), grid[0], grid[1]);
+        }
+        boolean crop = Boolean.parseBoolean(manifest.getProperty("crop", "false"));
+        String scale = VideoPipeline.scaleFilter(w, h, crop);
+        GlyphCodebook book = GlyphTrainer.train(Path.of(manifest.getProperty("source")),
+                new GlyphTrainer.Settings(config().getString("video.ffmpeg-path", "ffmpeg"), w, h, scale,
+                        tops, leaves, 150_000),
+                plugin.getLogger());
+        book.save(cache);
+        return new GlyphAssets(book, grid[0], grid[1]);
+    }
+
+    private static List<Path> audioSegments(Path audioDir) throws IOException {
+        if (!Files.isDirectory(audioDir)) {
+            return List.of();
+        }
+        try (var files = Files.list(audioDir)) {
+            return files.filter(p -> p.getFileName().toString().matches("a\\d{5}\\.ogg")).sorted().toList();
+        }
+    }
+
+    // ----------------------------------------------------------------- start
 
     /** Starts the picture and sound for a room. Must be called on the main thread. */
     public void start(Room room, Collection<Player> members) {
+        start(room, members, 0);
+    }
+
+    private void start(Room room, Collection<Player> members, int waitedSeconds) {
         if (sessions.containsKey(room.id())) {
             return;
         }
-        Path dir = videoDir(room);
-        Properties manifest = new Properties();
-        try (InputStream in = Files.newInputStream(dir.resolve("manifest.properties"))) {
-            manifest.load(in);
+        // Glyph mode needs the room's dictionary and pack. If they are still being built, wait.
+        if (glyphModeConfigured()) {
+            Future<?> job = packJobs.get(room.id());
+            int maxWait = config().getInt("video.glyph.max-prepare-seconds", 300);
+            if (job != null && !job.isDone() && waitedSeconds < maxWait) {
+                if (waitedSeconds % 10 == 0) {
+                    plugin.getLogger().info("Cinema4k: preparing the glyph screen for " + room.id()
+                            + " (" + waitedSeconds + " s)...");
+                }
+                Bukkit.getScheduler().runTaskLater(plugin, () -> start(room, members, waitedSeconds + 1), 20L);
+                return;
+            }
+        }
+        Properties manifest;
+        try {
+            manifest = loadManifest(videoDir(room));
         } catch (IOException e) {
             members.forEach(p -> messages.send(p, "video.not-ready"));
             return;
@@ -198,41 +319,94 @@ public final class PlaybackService implements Listener {
                 Math.max(room.corner1().getBlockY(), room.corner2().getBlockY()),
                 Math.max(room.corner1().getBlockZ(), room.corner2().getBlockZ())};
         BlockFace side = viewerSide(room.entry(), min, max);
+        String ffmpeg = config().getString("video.ffmpeg-path", "ffmpeg");
 
-        PatchSender patches = plugin.getConfig().getBoolean("video.nms", true) ? PatchSender.nmsOrNull() : null;
+        Session active = null;
+        GlyphAssets assets = glyphModeConfigured() ? glyphAssets.get(room.id()) : null;
+        if (assets != null) {
+            active = startGlyphs(room, members, assets, world, min, max, side, source, crop, ffmpeg);
+        } else if (glyphModeConfigured()) {
+            plugin.getLogger().warning("Cinema4k: no glyph dictionary for " + room.id()
+                    + " (was the pack sent?); falling back to maps.");
+        }
+        if (active == null) {
+            active = startMaps(room, members, world, min, max, side, width, height, fps, source, crop, ordered, ffmpeg);
+        }
+        if (active == null) {
+            return;
+        }
+        Session session = active;
+        int playFps = session.glyphMode() ? Math.max(1, config().getInt("video.glyph.fps", 60)) : fps;
+        sessions.put(room.id(), session);
+        session.thread = new Thread(() -> decodeLoop(room.id(), session, playFps),
+                "Cinema4k-Decode-" + room.id());
+        session.thread.setDaemon(true);
+        session.thread.start();
+        session.tick = Bukkit.getScheduler().runTaskTimer(plugin, () -> tick(room.id(), session), 1L, 1L);
+    }
+
+    private Session startGlyphs(Room room, Collection<Player> members, GlyphAssets assets, World world,
+                                int[] min, int[] max, BlockFace side, Path source, boolean crop, String ffmpeg) {
+        GlyphScreen screen;
+        try {
+            screen = GlyphScreen.build(world, min, max, side, assets.cols(), assets.rows(),
+                    GlyphScreen.fontKey(room.id()),
+                    config().getBoolean("video.glyph.flip", false),
+                    config().getDouble("video.glyph.y-offset-rows", 0.0),
+                    members.stream().filter(Player::isOnline).findFirst().orElse(null));
+            screen.setColumns(assets.cols());
+        } catch (Throwable t) {
+            // Unsupported server internals (for example a Spigot server or a changed packet).
+            plugin.getLogger().log(Level.WARNING, "Cinema4k: the glyph screen is not supported on this server;"
+                    + " falling back to maps.", t);
+            return null;
+        }
+        int fps = Math.max(1, config().getInt("video.glyph.fps", 60));
+        int w = assets.cols() * GlyphCodebook.TILE;
+        int h = assets.rows() * GlyphCodebook.TILE;
+        FrameStream stream;
+        try {
+            stream = new FrameStream(ffmpeg, source, 0, w, h, fps, crop, true);
+        } catch (IOException e) {
+            members.forEach(p -> messages.send(p, "video.failed", "%reason%", "ffmpeg did not start"));
+            return null;
+        }
+        GlyphEncoder encoder = new GlyphEncoder(assets.book(), assets.cols(), assets.rows(),
+                config().getInt("video.glyph.beam", 1),
+                config().getInt("video.glyph.skip-threshold", 768),
+                Math.max(1, config().getInt("video.glyph.threads", Math.max(1, Runtime.getRuntime().availableProcessors() / 2))));
+        plugin.getLogger().info("Cinema4k: room " + room.id() + " plays in glyph mode, " + assets.cols() + "x"
+                + assets.rows() + " tiles (" + w + "x" + h + " px) at " + fps + " fps.");
+        return new Session(null, screen, encoder, stream, List.copyOf(members), null, List.of());
+    }
+
+    private Session startMaps(Room room, Collection<Player> members, World world, int[] min, int[] max,
+                              BlockFace side, int width, int height, int fps, Path source, boolean crop,
+                              boolean ordered, String ffmpeg) {
+        PatchSender patches = config().getBoolean("video.nms", true) ? PatchSender.nmsOrNull() : null;
         if (patches == null) {
             plugin.getLogger().info("Cinema4k: using the Bukkit map path (about 20 fps max).");
         }
-
         int cols = width / Wall.TILE;
         int rows = height / Wall.TILE;
         MapView[] existing = reusableMaps(room.id(), cols * rows);
         Wall wall = Wall.build(world, min, max, side, cols, rows, existing, patches == null);
         List<Integer> mapIds = wall.mapIds();
         saveMapIds(room.id(), mapIds);
-
         FrameStream stream;
         try {
-            stream = new FrameStream(plugin.getConfig().getString("video.ffmpeg-path", "ffmpeg"),
-                    source, 0, width, height, fps, crop, ordered);
+            stream = new FrameStream(ffmpeg, source, 0, width, height, fps, crop, ordered);
         } catch (IOException e) {
             wall.remove();
             members.forEach(p -> messages.send(p, "video.failed", "%reason%", "ffmpeg did not start"));
-            return;
+            return null;
         }
-
-        long frameNanos = 1_000_000_000L / Math.max(1, fps);
-        Session active = new Session(wall, stream, List.copyOf(members), patches, mapIds);
-        active.thread = new Thread(() -> decodeLoop(room.id(), active, frameNanos),
-                "Cinema4k-Decode-" + room.id());
-        active.thread.setDaemon(true);
-        sessions.put(room.id(), active);
-        active.thread.start();
-
-        active.tick = Bukkit.getScheduler().runTaskTimer(plugin, () -> tick(room.id(), active), 1L, 1L);
+        return new Session(wall, null, null, stream, List.copyOf(members), patches, mapIds);
     }
 
-    /** Runs every server tick on the main thread. Refreshes viewers, sets the wall frame, starts the audio. */
+    // ------------------------------------------------------------------ tick
+
+    /** Runs every server tick on the main thread: viewers, Bukkit map sends, audio start, logs. */
     private void tick(String roomId, Session session) {
         if (sessions.get(roomId) != session) {
             if (session.tick != null) {
@@ -245,39 +419,70 @@ public final class PlaybackService implements Listener {
             refreshViewers(roomId, session);
         }
 
-        FrameBuffer.Snapshot snapshot = session.buffer.latest();
-        if (snapshot != null) {
-            session.wall.setCurrent(snapshot);
-            if (session.patches == null && snapshot.version() != session.lastSent) {
-                // Bukkit path: send changed tiles. If a frame was missed, the diff is not enough: send all.
-                boolean[] changed = snapshot.version() == session.lastSent + 1
-                        ? snapshot.changed()
-                        : Wall.allTiles(session.wall.cols() * session.wall.rows());
-                session.wall.sendChanged(session.viewers, changed);
+        if (!session.glyphMode()) {
+            FrameBuffer.Snapshot snapshot = session.buffer.latest();
+            if (snapshot != null) {
+                session.wall.setCurrent(snapshot);
+                if (session.patches == null && snapshot.version() != session.lastSent) {
+                    // Bukkit path: send changed tiles. If a frame was missed, the diff is not enough: send all.
+                    boolean[] changed = snapshot.version() == session.lastSent + 1
+                            ? snapshot.changed()
+                            : Wall.allTiles(session.wall.cols() * session.wall.rows());
+                    session.wall.sendChanged(session.viewers, changed);
+                }
+                session.lastSent = snapshot.version();
             }
-            session.lastSent = snapshot.version();
+        }
 
-            if (session.ticks % 100 == 0) {
-                long render = session.wall.drainRenderNanos();
-                long send = session.sendNanos.getAndSet(0);
-                long bytes = session.sentBytes.getAndSet(0);
-                long skippedFrames = session.skipped.getAndSet(0);
-                long notReady = session.notReady.getAndSet(0);
-                plugin.getLogger().info("Cinema4k playback " + roomId + ": frame " + snapshot.version()
-                        + ", render " + (render / 1_000_000L) + " ms, send " + (send / 1_000_000L)
-                        + " ms, sent " + (bytes / 1024) + " KB, skipped " + skippedFrames
-                        + " frames, " + notReady + " viewer-frames waited over the last 100 ticks"
-                        + (session.patches != null ? " (NMS)" : " (Bukkit)") + ".");
-            }
-            if (!session.audioStarted) {
+        // Start the sound once frame 0 has been on the wall for the start delay and every viewer has
+        // the pack (or the wait ran out). That instant is t0, the clock for picture and sound.
+        if (!session.audioStarted && session.firstFrameNanos != 0) {
+            long held = System.nanoTime() - session.firstFrameNanos;
+            boolean everyoneReady = session.viewers.stream()
+                    .allMatch(p -> !p.isOnline() || packLoaded.contains(p.getUniqueId()));
+            long maxWait = config().getLong("audio.max-pack-wait-ms", 15000) * 1_000_000L;
+            if (held >= config().getLong("audio.start-delay-ms", 1000) * 1_000_000L
+                    && (everyoneReady || held >= maxWait)) {
                 session.audioStarted = true;
                 startAudio(roomId, session);
+                session.t0 = System.nanoTime();
             }
+        }
+
+        if (session.ticks % 100 == 0) {
+            logStats(roomId, session);
         }
         if (session.finished) {
             stop(roomId);
         }
     }
+
+    private void logStats(String roomId, Session session) {
+        long shown = session.shown.getAndSet(0);
+        long skippedFrames = session.skipped.getAndSet(0);
+        long encode = session.encodeNanos.getAndSet(0);
+        long send = session.sendNanos.getAndSet(0);
+        if (session.glyphMode()) {
+            long bytes = session.glyph.sentBytes.getAndSet(0);
+            long dropped = session.glyph.droppedFrames.getAndSet(0);
+            plugin.getLogger().info(String.format(java.util.Locale.ROOT,
+                    "Cinema4k playback %s (glyphs): %.1f fps shown, encode %.2f ms/frame, send %.2f ms/frame,"
+                            + " ~%d KB/s per viewer, %d frames skipped by the decoder, %d viewer-frames waited.",
+                    roomId, shown / 5.0, shown == 0 ? 0 : encode / 1e6 / shown, shown == 0 ? 0 : send / 1e6 / shown,
+                    bytes / 1024 / 5 / Math.max(1, session.viewers.size()), skippedFrames, dropped));
+        } else {
+            long render = session.wall.drainRenderNanos();
+            long bytes = session.sentBytes.getAndSet(0);
+            long notReady = session.notReady.getAndSet(0);
+            plugin.getLogger().info("Cinema4k playback " + roomId + ": " + (shown / 5.0) + " fps shown, render "
+                    + (render / 1_000_000L) + " ms, send " + (send / 1_000_000L) + " ms, sent " + (bytes / 1024)
+                    + " KB, skipped " + skippedFrames + " frames, " + notReady
+                    + " viewer-frames waited over the last 100 ticks"
+                    + (session.patches != null ? " (NMS)" : " (Bukkit)") + ".");
+        }
+    }
+
+    // ----------------------------------------------------------------- audio
 
     private void startAudio(String roomId, Session session) {
         ResourcePackServer.Pack pack = packsByRoom.get(roomId);
@@ -291,12 +496,41 @@ public final class PlaybackService implements Listener {
             }
             if (packLoaded.contains(p.getUniqueId())) {
                 session.audioPlayed.add(p.getUniqueId());
-                p.playSound(p.getLocation(), pack.soundKey(), SoundCategory.MASTER, 1f, 1f);
+                playMovieSound(p, pack.soundKey());
             } else {
                 plugin.getLogger().info("Cinema4k: " + p.getName()
-                        + " has not loaded the audio pack yet; the sound starts when it loads.");
+                        + " has not loaded the pack yet; their sound joins at the next segment once it loads.");
             }
         }
+    }
+
+    /**
+     * Sound for a player who was not ready when the movie started. Minecraft cannot start a sound
+     * part-way, so the player waits for the next segment boundary and hears that segment, in sync.
+     */
+    private void joinAudioLate(String roomId, Session session, Player player) {
+        ResourcePackServer.Pack pack = packsByRoom.get(roomId);
+        if (pack == null || pack.segmentCount() == 0) {
+            return;
+        }
+        double segment = config().getDouble("audio.segment-seconds", 5.0);
+        double elapsed = (System.nanoTime() - session.t0) / 1e9;
+        int index = (int) Math.ceil(elapsed / segment);
+        if (index >= pack.segmentCount()) {
+            return;
+        }
+        double wait = index * segment - elapsed;
+        session.audioPlayed.add(player.getUniqueId());
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (player.isOnline() && sessions.get(roomId) == session) {
+                playMovieSound(player, pack.segmentKey(index));
+            }
+        }, Math.max(0L, Math.round(wait * 20.0)));
+    }
+
+    /** The sound follows the player, so walking around the room does not fade it. */
+    private static void playMovieSound(Player p, String key) {
+        p.playSound(p, key, SoundCategory.MASTER, 1f, 1f);
     }
 
     /**
@@ -332,6 +566,8 @@ public final class PlaybackService implements Listener {
         }
     }
 
+    // ------------------------------------------------------------------ stop
+
     /** Stops the room's playback and removes its screen. Must be called on the main thread. */
     public void stop(String roomId) {
         Session session = sessions.remove(roomId);
@@ -342,7 +578,10 @@ public final class PlaybackService implements Listener {
             session.tick.cancel();
         }
         session.stream.close();
-        session.wall.remove();
+        if (session.wall != null) {
+            session.wall.remove();
+        }
+        // The glyph screen is removed by the decoding thread when it sees the session is gone.
     }
 
     public void shutdown() {
@@ -353,36 +592,48 @@ public final class PlaybackService implements Listener {
                     session.tick.cancel();
                 }
                 session.stream.close();
+                if (session.glyph != null) {
+                    session.glyph.destroy();
+                }
             }
         }
         background.shutdownNow();
         packs.close();
     }
 
+    // ---------------------------------------------------------------- decode
+
     /**
-     * Publishes frames on a clock: frame i is due at start + i / fps. If decoding falls behind,
-     * frames are skipped without converting them, so the picture stays on time with the audio.
+     * Shows frame 0 and holds it until the sound starts (t0). Then frame i is due at
+     * t0 + offset + i / fps. If decoding falls behind, frames are skipped without converting them,
+     * at most fps / 5 in a row so the picture never freezes.
      */
-    private void decodeLoop(String roomId, Session session, long frameNanos) {
-        int cols = session.wall.cols();
-        int rows = session.wall.rows();
-        int width = session.wall.pixelWidth();
-        int fps = (int) Math.max(1, 1_000_000_000L / frameNanos);
-        // Never skip more than this many frames in a row: at least ~5 fps reach the wall, even when
-        // the decoder cannot keep up. Without this, one slow stretch could freeze the picture.
+    private void decodeLoop(String roomId, Session session, int fps) {
+        long frameNanos = 1_000_000_000L / fps;
         int maxSkipInRow = Math.max(1, fps / 5);
         int skippedInRow = 0;
-        long start = -1;
+        long offset = config().getLong("audio.offset-ms", 0) * 1_000_000L;
         long index = 0;
         long published = 0;
         byte[] previous = null;
         try {
-            while (sessions.containsKey(roomId) && session.stream.read()) {
-                long now = System.nanoTime();
-                if (start < 0) {
-                    start = now;
+            // Frame 0: shown at once, then held still until the sound starts.
+            if (!session.stream.read()) {
+                session.finished = true;
+                return;
+            }
+            previous = showFrame(session, null, published++);
+            session.firstFrameNanos = System.nanoTime();
+            while (session.t0 == 0 && sessions.get(roomId) == session) {
+                LockSupport.parkNanos(20_000_000L);
+                if (session.glyphMode()) {
+                    pushGlyphs(session); // spawns the screen for viewers whose pack just loaded
                 }
-                long due = start + index * frameNanos;
+            }
+            index = 1;
+            while (sessions.get(roomId) == session && session.stream.read()) {
+                long now = System.nanoTime();
+                long due = session.t0 + offset + index * 1_000_000_000L / fps;
                 index++;
                 long late = now - due;
                 if (late > frameNanos && skippedInRow < maxSkipInRow) {
@@ -395,27 +646,68 @@ public final class PlaybackService implements Listener {
                     session.warnedSlow = true;
                     plugin.getLogger().warning("Cinema4k: the decoder is slower than " + fps
                             + " fps for room " + roomId + "; the picture will lag behind the audio."
-                            + " Lower fps, use a smaller wall, or pre-render the video.");
+                            + " Lower the fps or the screen size.");
                 }
                 sleepUntil(due);
-                byte[] pixels = session.stream.dither();
-                boolean[] changed = Wall.changedTiles(previous, pixels, width, cols, rows);
-                session.buffer.publish(pixels, changed);
-
-                if (session.patches != null) {
-                    long sendStart = System.nanoTime();
-                    sendFrame(session, pixels, published);
-                    session.sendNanos.addAndGet(System.nanoTime() - sendStart);
-                }
-                previous = pixels;
-                published++;
+                previous = showFrame(session, previous, published++);
             }
         } catch (Throwable t) {
             // Any failure here would otherwise stop the thread silently and freeze the wall.
             plugin.getLogger().log(Level.SEVERE, "Playback crashed for " + roomId, t);
+        } finally {
+            if (session.glyph != null) {
+                session.glyph.destroy();
+                session.encoder.close();
+            }
         }
         // The video ended or failed. The tick task removes the screen on the main thread.
         session.finished = true;
+    }
+
+    /** Encodes and sends the frame most recently read. Returns what the maps path diffs against next. */
+    private byte[] showFrame(Session session, byte[] previous, long published) {
+        session.shown.incrementAndGet();
+        if (session.glyphMode()) {
+            long start = System.nanoTime();
+            boolean[] changed = session.encoder.encode(session.stream.rgb());
+            session.glyph.update(changed, session.encoder::rowText);
+            long encoded = System.nanoTime();
+            session.encodeNanos.addAndGet(encoded - start);
+            pushGlyphs(session);
+            session.sendNanos.addAndGet(System.nanoTime() - encoded);
+            return null;
+        }
+        int cols = session.wall.cols();
+        int rows = session.wall.rows();
+        int width = session.wall.pixelWidth();
+        byte[] pixels = session.stream.dither();
+        boolean[] changed = Wall.changedTiles(previous, pixels, width, cols, rows);
+        session.buffer.publish(pixels, changed);
+        if (session.patches != null) {
+            long sendStart = System.nanoTime();
+            sendFrame(session, pixels, published);
+            session.sendNanos.addAndGet(System.nanoTime() - sendStart);
+        }
+        return pixels;
+    }
+
+    /** Glyph viewers are only those whose pack (with the font) is loaded; others would see boxes. */
+    private void pushGlyphs(Session session) {
+        List<Player> ready = new ArrayList<>(session.viewers.size());
+        for (Player p : session.viewers) {
+            if (packLoaded.contains(p.getUniqueId())) {
+                ready.add(p);
+            }
+        }
+        session.glyph.push(ready);
+    }
+
+    private static Properties loadManifest(Path dir) throws IOException {
+        Properties manifest = new Properties();
+        try (InputStream in = Files.newInputStream(dir.resolve("manifest.properties"))) {
+            manifest.load(in);
+        }
+        return manifest;
     }
 
     /**

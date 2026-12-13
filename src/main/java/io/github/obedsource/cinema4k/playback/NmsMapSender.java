@@ -44,6 +44,11 @@ final class NmsMapSender implements PatchSender {
     @Override
     public boolean ready(Player p) {
         Channel channel = channel(p);
+        // Netty's default limit (64 KB) is smaller than one frame of a wall, so a single frame made
+        // the channel "not writable" and the next frames were skipped. Give video a few frames of room.
+        if (channel.config().getWriteBufferWaterMark().high() < 1024 * 1024) {
+            channel.config().setWriteBufferWaterMark(new io.netty.channel.WriteBufferWaterMark(512 * 1024, 1024 * 1024));
+        }
         return channel.isActive() && channel.isWritable();
     }
 

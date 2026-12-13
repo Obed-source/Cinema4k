@@ -104,3 +104,22 @@ Control items are exempt from `no-drop` for owner and moderators, and are protec
 - Gradle Kotlin DSL, Paper API as `compileOnly`, PacketEvents as a shaded dependency.
 - Languages: `lang/en.yml` and `lang/es.yml`. Everything in the code is English.
 - Public repo: https://github.com/Obed-source/Cinema4k
+
+## Glyph screen (video at 60 fps)
+
+Maps send one byte per pixel per frame, which caps fps by bandwidth. Glyph mode sends references
+to images the client already has:
+
+1. On the first play of a video, `GlyphTrainer` decodes only keyframes and learns a dictionary of
+   4096 full-colour 8x8 tiles (two-level k-means). It is cached in `videos/<room>/glyph/`.
+2. The tiles become glyphs of a font in the room's resource pack (`cinema4k:screen_<room>`), mapped
+   to characters from U+4E00. A spacer `!` with advance -1 closes the 1-unit gap bitmap glyphs leave.
+3. The screen is one virtual `text_display` per row of tiles (packets only, nothing in the world).
+   Each frame, `GlyphEncoder` picks the closest tile for every 8x8 block (tiles that barely moved
+   keep their glyph), and only changed rows are sent, all in one bundle per viewer.
+
+A 512x288 screen costs ~10 KB per frame at most (~0.6 MB/s at 60 fps) versus ~295 KB for maps.
+If the server internals differ (Spigot, changed packets), the room falls back to maps.
+
+Audio: frame 0 is held until viewers have the pack (or `audio.max-pack-wait-ms`), then sound and
+picture start from one clock `t0`. Late pack loads join at the next audio segment boundary.

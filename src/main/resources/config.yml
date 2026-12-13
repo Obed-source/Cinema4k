@@ -11,6 +11,19 @@ video:
   dither: ordered       # ordered (small files, stable) or floyd (smoother, much larger files)
   pack-port: 25580      # local HTTP port that serves the audio resource packs
   pack-public-url: http://127.0.0.1:25580   # address clients use to download the pack
+  mode: glyphs          # glyphs: text displays + a font learned from the video, full colour, 60 fps (Paper 1.20.5+).
+                        # maps: item frames with maps (palette colours). Glyph mode falls back to maps by itself
+                        # if the server does not support it.
+  glyph:
+    columns: 64         # tiles across (8 px each): 64 = 512 px. More = sharper picture, more bandwidth.
+    fps: 60             # playback rate in glyph mode (the source is resampled to it)
+    tiles: 4096         # size of the learned tile dictionary (up to 20992)
+    beam: 1             # 1 = fastest search, 2 = a little more accurate
+    skip-threshold: 768 # a tile whose thumbnail moved less than this keeps its glyph (no flicker, less data)
+    threads: 2          # encoding threads
+    max-prepare-seconds: 300   # how long a start waits for the dictionary to be learned (first play only)
+    flip: false         # turn the screen 180 degrees if it is seen from behind
+    y-offset-rows: 0    # move the picture up (+) or down (-) by this many tile rows
   nms: true             # true: send map patches with NMS (fast). false: Bukkit sendMap (about 20 fps max)
   fps: 15               # 1080p decodes at ~14 fps on a single core; 20 needs a smaller screen.
   fit-mode: letterbox   # crop or letterbox
@@ -30,6 +43,9 @@ wall:
   max-height: 9           # a 4K screen (about 30x17 blocks, ~500 maps) is not supported
 
 audio:
+  start-delay-ms: 1000      # frame 0 is held this long before sound and picture start together
+  offset-ms: 0              # delays the picture against the sound (raise it if the picture is early)
+  max-pack-wait-ms: 15000   # the start waits up to this long for every viewer to load the pack
   segment-seconds: 5
   bitrate-kbps: 64
   drift-correction-seconds: 10

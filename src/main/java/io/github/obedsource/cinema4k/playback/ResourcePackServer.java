@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
@@ -26,7 +27,15 @@ public final class ResourcePackServer implements AutoCloseable {
     /** Pack format 46 is Minecraft 1.21.4. */
     private static final int PACK_FORMAT = 46;
 
-    public record Pack(String url, String sha1, String soundKey) {
+    /**
+     * @param soundKey     the whole movie's sound
+     * @param segmentCount how many fixed-length segment sounds the pack has (for late joiners)
+     */
+    public record Pack(String url, String sha1, String soundKey, int segmentCount) {
+        /** Sound key of audio segment {@code index}. */
+        public String segmentKey(int index) {
+            return soundKey + "_s" + index;
+        }
     }
 
     private final HttpServer server;
@@ -51,32 +60,72 @@ public final class ResourcePackServer implements AutoCloseable {
             }
             exchange.close();
         });
+        // Several players download at once when a room starts; the default executor serves one at a time.
+        this.server.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(4, r -> {
+            Thread t = new Thread(r, "Cinema4k-PackHttp");
+            t.setDaemon(true);
+            return t;
+        }));
         this.server.start();
     }
 
-    /**
-     * Builds the pack for a room's audio file and makes it downloadable.
-     * The sound key is {@code cinema4k:room_<id>}; the room id must use [a-z0-9_-].
-     */
+    /** Audio only (kept for callers that do not need the rest). */
     public Pack publish(String roomId, Path audioFile) throws IOException {
+        return publish(roomId, audioFile, List.of(), Map.of());
+    }
+
+    /**
+     * Builds a room's pack and makes it downloadable.
+     *
+     * <ul>
+     *   <li>{@code cinema4k:room_<id>}: the whole movie, streamed</li>
+     *   <li>{@code cinema4k:room_<id>_s<n>}: segment n, streamed (a late joiner starts at a boundary)</li>
+     *   <li>{@code extra}: any other files, path inside the zip to bytes (for example the screen font)</li>
+     * </ul>
+     * The room id must use [a-z0-9_-].
+     */
+    public Pack publish(String roomId, Path audioFile, List<Path> segments, Map<String, byte[]> extra)
+            throws IOException {
         String key = "room_" + roomId;
-        byte[] zip = buildZip(key, audioFile);
+        byte[] zip = buildZip(key, roomId, audioFile, segments, extra);
         String sha1 = sha1Hex(zip);
         String name = key + "-" + sha1.substring(0, 12) + ".zip";
         packs.put(name, zip);
-        return new Pack(publicBaseUrl + "/packs/" + name, sha1, "cinema4k:" + key);
+        return new Pack(publicBaseUrl + "/packs/" + name, sha1, "cinema4k:" + key, segments.size());
     }
 
-    private static byte[] buildZip(String key, Path audioFile) throws IOException {
+    private static byte[] buildZip(String key, String roomId, Path audioFile, List<Path> segments,
+                                   Map<String, byte[]> extra) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+            // pack_format/supported_formats for 1.20.2-1.21.8 clients, min/max_format for 1.21.9+.
             put(zip, "pack.mcmeta", "{\"pack\":{\"pack_format\":" + PACK_FORMAT
+                    + ",\"supported_formats\":[" + PACK_FORMAT + ",999]"
+                    + ",\"min_format\":" + PACK_FORMAT + ",\"max_format\":999"
                     + ",\"description\":\"Cinema4k playback\"}}");
-            put(zip, "assets/cinema4k/sounds.json", "{\"" + key + "\":{\"sounds\":[{\"name\":\"cinema4k:room/"
-                    + key.substring("room_".length()) + "\",\"stream\":true}]}}");
-            zip.putNextEntry(new ZipEntry("assets/cinema4k/sounds/room/" + key.substring("room_".length()) + ".ogg"));
+            StringBuilder sounds = new StringBuilder("{");
+            sounds.append('"').append(key).append("\":{\"sounds\":[{\"name\":\"cinema4k:room/")
+                    .append(roomId).append("\",\"stream\":true}]}");
+            for (int i = 0; i < segments.size(); i++) {
+                sounds.append(",\"").append(key).append("_s").append(i)
+                        .append("\":{\"sounds\":[{\"name\":\"cinema4k:room/").append(roomId).append("_s").append(i)
+                        .append("\",\"stream\":true}]}");
+            }
+            sounds.append('}');
+            put(zip, "assets/cinema4k/sounds.json", sounds.toString());
+            zip.putNextEntry(new ZipEntry("assets/cinema4k/sounds/room/" + roomId + ".ogg"));
             Files.copy(audioFile, zip);
             zip.closeEntry();
+            for (int i = 0; i < segments.size(); i++) {
+                zip.putNextEntry(new ZipEntry("assets/cinema4k/sounds/room/" + roomId + "_s" + i + ".ogg"));
+                Files.copy(segments.get(i), zip);
+                zip.closeEntry();
+            }
+            for (Map.Entry<String, byte[]> e : extra.entrySet()) {
+                zip.putNextEntry(new ZipEntry(e.getKey()));
+                zip.write(e.getValue());
+                zip.closeEntry();
+            }
         }
         return bytes.toByteArray();
     }
