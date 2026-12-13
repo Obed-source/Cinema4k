@@ -1,6 +1,7 @@
 package io.github.obedsource.cinema4k.playback;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -11,6 +12,7 @@ import org.bukkit.World;
 import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.ItemFrame;
+import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.MapMeta;
 import org.bukkit.map.MapCanvas;
@@ -71,7 +73,7 @@ public final class Wall {
      * @param rows       tiles down
      */
     public static Wall build(World world, int[] min, int[] max, BlockFace viewerSide,
-                             int cols, int rows) {
+                             int cols, int rows, MapView[] existing) {
         Wall wall = new Wall();
         wall.cols = cols;
         wall.rows = rows;
@@ -96,7 +98,10 @@ public final class Wall {
                 Location at = new Location(world, bx + 0.5, y + 0.5, bz + 0.5);
                 BlockFace facing = viewerSide;
 
-                MapView view = Bukkit.createMap(world);
+                MapView view = existing == null ? null : existing[row * cols + col];
+                if (view == null) {
+                    view = Bukkit.createMap(world);
+                }
                 for (MapRenderer r : new ArrayList<>(view.getRenderers())) {
                     view.removeRenderer(r);
                 }
@@ -119,6 +124,38 @@ public final class Wall {
             }
         }
         return wall;
+    }
+
+    /** Map ids in tile order, saved so the next playback can reuse them. */
+    public List<Integer> mapIds() {
+        List<Integer> ids = new ArrayList<>();
+        for (MapView view : views) {
+            ids.add(view.getId());
+        }
+        return ids;
+    }
+
+    static boolean[] allTiles(int count) {
+        boolean[] all = new boolean[count];
+        java.util.Arrays.fill(all, true);
+        return all;
+    }
+
+    /**
+     * Sends the tiles that changed to each viewer, from the main thread. Players then receive
+     * the frame right away, without waiting for Minecraft's item frame sync.
+     */
+    public void sendChanged(Collection<Player> viewers, boolean[] changed) {
+        for (int i = 0; i < views.size(); i++) {
+            if (!changed[i]) {
+                continue;
+            }
+            for (Player p : viewers) {
+                if (p.isOnline()) {
+                    p.sendMap(views.get(i));
+                }
+            }
+        }
     }
 
     /** Removes every item frame this wall created. */

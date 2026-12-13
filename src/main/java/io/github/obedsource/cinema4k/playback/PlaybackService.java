@@ -17,7 +17,9 @@ import org.bukkit.Location;
 import org.bukkit.SoundCategory;
 import org.bukkit.World;
 import org.bukkit.block.BlockFace;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
+import org.bukkit.map.MapView;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitTask;
 
@@ -42,6 +44,7 @@ public final class PlaybackService {
         Thread thread;
         BukkitTask tick;
         int ticks;
+        long lastSent;
         boolean audioStarted;
         volatile boolean finished;
 
@@ -121,7 +124,11 @@ public final class PlaybackService {
                 Math.max(room.corner1().getBlockZ(), room.corner2().getBlockZ())};
         BlockFace side = viewerSide(room.entry(), min, max);
 
-        Wall wall = Wall.build(world, min, max, side, width / Wall.TILE, height / Wall.TILE);
+        int cols = width / Wall.TILE;
+        int rows = height / Wall.TILE;
+        MapView[] existing = reusableMaps(room.id(), cols * rows);
+        Wall wall = Wall.build(world, min, max, side, cols, rows, existing);
+        saveMapIds(room.id(), wall.mapIds());
 
         FrameStream stream;
         try {
@@ -134,9 +141,9 @@ public final class PlaybackService {
         }
 
         // One session object shared by the decoder and the tick, so both use the same frame buffer.
-        long frameMillis = Math.max(1, 1000L / fps);
+        long frameNanos = 1_000_000_000L / Math.max(1, fps);
         Session active = new Session(wall, stream, List.copyOf(members));
-        active.thread = new Thread(() -> decodeLoop(room.id(), active, frameMillis),
+        active.thread = new Thread(() -> decodeLoop(room.id(), active, frameNanos),
                 "Cinema4k-Decode-" + room.id());
         active.thread.setDaemon(true);
         sessions.put(room.id(), active);
@@ -158,6 +165,14 @@ public final class PlaybackService {
             return;
         }
         session.wall.setCurrent(snapshot);
+        if (snapshot.version() != session.lastSent) {
+            // Send only the tiles that changed. If a frame was missed, the diff is not enough: send all.
+            boolean[] changed = snapshot.version() == session.lastSent + 1
+                    ? snapshot.changed()
+                    : Wall.allTiles(session.wall.cols() * session.wall.rows());
+            session.wall.sendChanged(session.members, changed);
+            session.lastSent = snapshot.version();
+        }
         session.ticks++;
         if (session.ticks % 100 == 0) {
             long render = session.wall.drainRenderNanos();
@@ -213,8 +228,7 @@ public final class PlaybackService {
      * Publishes frames on a clock: frame i is due at start + i / fps. If decoding falls behind,
      * frames are skipped without converting them, so the picture stays on time with the audio.
      */
-    private void decodeLoop(String roomId, Session session, long frameMillis) {
-        final long frameNanos = frameMillis * 1_000_000L;
+    private void decodeLoop(String roomId, Session session, long frameNanos) {
         int cols = session.wall.cols();
         int rows = session.wall.rows();
         int width = session.wall.pixelWidth();
@@ -248,6 +262,37 @@ public final class PlaybackService {
         }
         // The video ended or failed. The tick task removes the screen on the main thread.
         session.finished = true;
+    }
+
+    /** Map ids saved for this room, reused so each playback does not create new map files. */
+    private MapView[] reusableMaps(String roomId, int count) {
+        List<Integer> ids = mapIdsFile().getIntegerList(roomId);
+        if (ids.size() != count) {
+            return null;
+        }
+        MapView[] views = new MapView[count];
+        for (int i = 0; i < count; i++) {
+            views[i] = Bukkit.getMap(ids.get(i));
+        }
+        return views;
+    }
+
+    private void saveMapIds(String roomId, List<Integer> ids) {
+        YamlConfiguration file = mapIdsFile();
+        file.set(roomId, ids);
+        try {
+            file.save(mapIdsPath().toFile());
+        } catch (IOException e) {
+            plugin.getLogger().warning("Could not save map ids for " + roomId + ": " + e.getMessage());
+        }
+    }
+
+    private YamlConfiguration mapIdsFile() {
+        return YamlConfiguration.loadConfiguration(mapIdsPath().toFile());
+    }
+
+    private Path mapIdsPath() {
+        return plugin.getDataFolder().toPath().resolve("maps.yml");
     }
 
     private Path videoDir(Room room) {
