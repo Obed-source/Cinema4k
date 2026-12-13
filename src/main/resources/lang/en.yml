@@ -63,6 +63,9 @@ room:
 teleport:
   blocked: "You cannot teleport while in a cinema room."
 
+rules:
+  denied: "This action is not allowed in this room."
+
 error:
   no-permission: "You do not have permission."
   players-only: "Only players can use this command."

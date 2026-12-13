@@ -63,6 +63,9 @@ room:
 teleport:
   blocked: "No puedes teletransportarte mientras estás en una sala."
 
+rules:
+  denied: "Esta acción no está permitida en esta sala."
+
 error:
   no-permission: "No tienes permiso."
   players-only: "Solo los jugadores pueden usar este comando."

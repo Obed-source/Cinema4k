@@ -9,6 +9,7 @@ import io.github.obedsource.cinema4k.command.CinemaCommand;
 import io.github.obedsource.cinema4k.inventory.InventoryService;
 import io.github.obedsource.cinema4k.lang.Messages;
 import io.github.obedsource.cinema4k.listener.SessionListener;
+import io.github.obedsource.cinema4k.listener.RulesListener;
 import io.github.obedsource.cinema4k.listener.SetupListener;
 import io.github.obedsource.cinema4k.listener.TeleportGuard;
 import io.github.obedsource.cinema4k.room.RoomRepository;
@@ -56,6 +57,7 @@ public final class Cinema4kPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new TeleportGuard(sessions, messages), this);
         getServer().getPluginManager().registerEvents(new SessionListener(inventory, rooms), this);
         getServer().getPluginManager().registerEvents(new SetupListener(tools, selections, messages), this);
+        getServer().getPluginManager().registerEvents(new RulesListener(this, rooms, messages), this);
 
         CinemaCommand command = new CinemaCommand(this, messages, rooms, tools, selections);
         getCommand("cinema").setExecutor(command);

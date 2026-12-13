@@ -244,6 +244,24 @@ public final class RoomService {
         return ActionResult.OK;
     }
 
+    /**
+     * True when the player is inside a room and is a plain member (not owner or moderator).
+     * Room rules apply only to plain members.
+     */
+    public boolean isRestricted(UUID uuid) {
+        Optional<RoomSessions.Session> session = sessions.get(uuid);
+        if (session.isEmpty()) {
+            return false;
+        }
+        Room room = rooms.get(session.get().roomId());
+        return room != null && !room.canManage(uuid);
+    }
+
+    /** The room a player is currently in, if any. */
+    public Optional<Room> roomOf(UUID uuid) {
+        return sessions.get(uuid).map(s -> rooms.get(s.roomId()));
+    }
+
     /** Releases every reservation a player holds. Called on quit so seats are not lost. */
     public void handleQuit(UUID uuid) {
         synchronized (lock) {
