@@ -43,6 +43,21 @@ public final class Wall {
         this.current = snapshot;
     }
 
+    private int cols;
+    private int rows;
+
+    int cols() {
+        return cols;
+    }
+
+    int rows() {
+        return rows;
+    }
+
+    int pixelWidth() {
+        return cols * TILE;
+    }
+
     FrameBuffer.Snapshot current() {
         return current;
     }
@@ -58,6 +73,8 @@ public final class Wall {
     public static Wall build(World world, int[] min, int[] max, BlockFace viewerSide,
                              int cols, int rows) {
         Wall wall = new Wall();
+        wall.cols = cols;
+        wall.rows = rows;
         boolean flatX = min[0] == max[0];
         int dx = viewerSide == BlockFace.EAST ? 1 : (viewerSide == BlockFace.WEST ? -1 : 0);
         int dz = viewerSide == BlockFace.SOUTH ? 1 : (viewerSide == BlockFace.NORTH ? -1 : 0);
@@ -84,7 +101,7 @@ public final class Wall {
                     view.removeRenderer(r);
                 }
                 view.setTrackingPosition(false);
-                view.addRenderer(new TileRenderer(wall, cols * TILE, col * TILE, row * TILE));
+                view.addRenderer(new TileRenderer(wall, row * cols + col, cols * TILE, col * TILE, row * TILE));
                 wall.views.add(view);
 
                 ItemStack map = new ItemStack(Material.FILLED_MAP);
@@ -116,16 +133,51 @@ public final class Wall {
     }
 
     /** Draws one 128x128 tile from the frame buffer. Runs on the main thread from the map renderer. */
+    /**
+     * Which tiles differ between two frames. Runs on the decoding thread, never on the main thread.
+     * A null previous frame marks every tile as changed.
+     */
+    static boolean[] changedTiles(byte[] previous, byte[] next, int frameWidth, int cols, int rows) {
+        boolean[] changed = new boolean[cols * rows];
+        if (previous == null) {
+            java.util.Arrays.fill(changed, true);
+            return changed;
+        }
+        for (int ty = 0; ty < rows; ty++) {
+            for (int tx = 0; tx < cols; tx++) {
+                boolean diff = false;
+                int base = ty * TILE * frameWidth + tx * TILE;
+                for (int y = 0; y < TILE && !diff; y++) {
+                    int row = base + y * frameWidth;
+                    diff = !java.util.Arrays.equals(previous, row, row + TILE, next, row, row + TILE);
+                }
+                changed[ty * cols + tx] = diff;
+            }
+        }
+        return changed;
+    }
+
+    /** Main-thread time spent drawing tiles since the last call, in nanoseconds. */
+    long drainRenderNanos() {
+        long n = renderNanos;
+        renderNanos = 0;
+        return n;
+    }
+
+    private long renderNanos;
+
     static final class TileRenderer extends MapRenderer {
         private final Wall wall;
+        private final int index;
         private final int frameWidth;
         private final int offsetX;
         private final int offsetY;
         private int lastVersion = -1;
 
-        TileRenderer(Wall wall, int frameWidth, int offsetX, int offsetY) {
+        TileRenderer(Wall wall, int index, int frameWidth, int offsetX, int offsetY) {
             super(false);
             this.wall = wall;
+            this.index = index;
             this.frameWidth = frameWidth;
             this.offsetX = offsetX;
             this.offsetY = offsetY;
@@ -137,18 +189,20 @@ public final class Wall {
             if (snap == null || snap.version() == lastVersion) {
                 return;
             }
+            long start = System.nanoTime();
+            // If this map skipped a frame (for example it was created late), redraw the whole tile.
+            boolean full = lastVersion != snap.version() - 1;
             lastVersion = snap.version();
-            byte[] pixels = snap.pixels();
-            for (int y = 0; y < TILE; y++) {
-                int row = (offsetY + y) * frameWidth + offsetX;
-                for (int x = 0; x < TILE; x++) {
-                    byte value = pixels[row + x];
-                    // Only write pixels that changed: most of a frame is the same as the last one.
-                    if (canvas.getPixel(x, y) != value) {
-                        canvas.setPixel(x, y, value);
+            if (full || snap.changed()[index]) {
+                byte[] pixels = snap.pixels();
+                for (int y = 0; y < TILE; y++) {
+                    int row = (offsetY + y) * frameWidth + offsetX;
+                    for (int x = 0; x < TILE; x++) {
+                        canvas.setPixel(x, y, pixels[row + x]);
                     }
                 }
             }
+            wall.renderNanos += System.nanoTime() - start;
         }
     }
 }

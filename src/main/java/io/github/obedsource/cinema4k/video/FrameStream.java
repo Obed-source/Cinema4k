@@ -39,14 +39,24 @@ public final class FrameStream implements AutoCloseable {
         this.in = process.getInputStream();
     }
 
-    /** Next frame as palette indexes, or null at the end of the video. */
-    public byte[] next() throws IOException {
-        if (!VideoPipeline.readFully(in, rgb)) {
-            return null;
-        }
+    /**
+     * Reads the next raw frame without converting it. Returns false at the end of the video.
+     * Use this to skip frames cheaply when playback is behind the clock.
+     */
+    public boolean read() throws IOException {
+        return VideoPipeline.readFully(in, rgb);
+    }
+
+    /** Converts the frame most recently read with {@link #read()} into palette indexes. */
+    public byte[] dither() {
         return ordered
                 ? MapDither.ditherOrdered(rgb, width, height)
                 : MapDither.dither(rgb, width, height);
+    }
+
+    /** Next frame as palette indexes, or null at the end of the video. */
+    public byte[] next() throws IOException {
+        return read() ? dither() : null;
     }
 
     public boolean isAlive() {

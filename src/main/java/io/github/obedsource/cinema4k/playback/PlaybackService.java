@@ -41,6 +41,7 @@ public final class PlaybackService {
         final List<Player> members;
         Thread thread;
         BukkitTask tick;
+        int ticks;
         boolean audioStarted;
         volatile boolean finished;
 
@@ -157,6 +158,12 @@ public final class PlaybackService {
             return;
         }
         session.wall.setCurrent(snapshot);
+        session.ticks++;
+        if (session.ticks % 100 == 0) {
+            long render = session.wall.drainRenderNanos();
+            plugin.getLogger().info("Cinema4k playback " + roomId + ": frame " + snapshot.version()
+                    + ", render " + (render / 1_000_000L) + " ms over the last 100 ticks.");
+        }
         if (!session.audioStarted) {
             session.audioStarted = true;
             ResourcePackServer.Pack pack = packsByRoom.get(roomId);
@@ -202,17 +209,37 @@ public final class PlaybackService {
         packs.close();
     }
 
+    /**
+     * Publishes frames on a clock: frame i is due at start + i / fps. If decoding falls behind,
+     * frames are skipped without converting them, so the picture stays on time with the audio.
+     */
     private void decodeLoop(String roomId, Session session, long frameMillis) {
-        long next = System.currentTimeMillis();
+        final long frameNanos = frameMillis * 1_000_000L;
+        int cols = session.wall.cols();
+        int rows = session.wall.rows();
+        int width = session.wall.pixelWidth();
+        long start = -1;
+        long index = 0;
+        byte[] previous = null;
         try {
-            byte[] frame;
-            while (sessions.containsKey(roomId) && (frame = session.stream.next()) != null) {
-                session.buffer.publish(frame);
-                next += frameMillis;
-                long wait = next - System.currentTimeMillis();
-                if (wait > 0) {
-                    Thread.sleep(wait);
+            while (sessions.containsKey(roomId) && session.stream.read()) {
+                long now = System.nanoTime();
+                if (start < 0) {
+                    start = now;
                 }
+                long due = start + index * frameNanos;
+                index++;
+                if (now - due > frameNanos) {
+                    continue; // behind the clock: skip this frame, do not convert it
+                }
+                long wait = due - now;
+                if (wait > 0) {
+                    Thread.sleep(wait / 1_000_000L, (int) (wait % 1_000_000L));
+                }
+                byte[] pixels = session.stream.dither();
+                boolean[] changed = Wall.changedTiles(previous, pixels, width, cols, rows);
+                session.buffer.publish(pixels, changed);
+                previous = pixels;
             }
         } catch (IOException e) {
             plugin.getLogger().warning("Playback stopped for " + roomId + ": " + e.getMessage());
