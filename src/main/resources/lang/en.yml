@@ -71,4 +71,6 @@ error:
   players-only: "Only players can use this command."
   wall-not-flat: "The screen must be a flat plane, not a 3D box."
   wall-too-small: "This screen is too small. It needs at least 2x2 blocks."
+  wall-too-small-strong: "Strong quality needs a screen of at least 4x3 blocks."
+  wall-too-large: "This screen is too large. The maximum is 15x9 blocks (1080p)."
   video-failed: "Video processing failed: %reason%"

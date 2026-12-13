@@ -116,10 +116,13 @@ public final class CinemaCommand implements CommandExecutor {
         }
 
         var config = plugin.getConfig();
+        boolean strict = "strong".equalsIgnoreCase(config.getString("video.quality.mode", "standard"));
         WallValidator.Result wall = WallValidator.validate(
                 selection.corner1, selection.corner2,
                 config.getInt("wall.min-width", 2), config.getInt("wall.min-height", 2),
-                config.getInt("wall.strong-width", 4), config.getInt("wall.strong-height", 3));
+                config.getInt("wall.strong-width", 4), config.getInt("wall.strong-height", 3),
+                config.getInt("wall.max-width", 15), config.getInt("wall.max-height", 9),
+                strict);
         if (!wall.valid()) {
             messages.send(player, wall.error());
             return;

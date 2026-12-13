@@ -27,7 +27,8 @@ public final class WallValidator {
      * @param strongHeight  recommended height for strong quality
      */
     public static Result validate(Location a, Location b, int minWidth, int minHeight,
-                                  int strongWidth, int strongHeight) {
+                                  int strongWidth, int strongHeight,
+                                  int maxWidth, int maxHeight, boolean strictStrong) {
         if (a == null || b == null || a.getWorld() == null || b.getWorld() == null
                 || !a.getWorld().equals(b.getWorld())) {
             return Result.invalid("error.wall-not-flat");
@@ -62,7 +63,17 @@ public final class WallValidator {
             return Result.invalid("error.wall-too-small");
         }
 
-        String warning = (width < strongWidth || height < strongHeight) ? "wall.strong-warning" : null;
+        // The box may be placed either way round, so a vertical screen is checked the same way.
+        boolean fits = (width <= maxWidth && height <= maxHeight) || (width <= maxHeight && height <= maxWidth);
+        if (!fits) {
+            return Result.invalid("error.wall-too-large");
+        }
+
+        boolean belowStrong = width < strongWidth || height < strongHeight;
+        if (belowStrong && strictStrong) {
+            return Result.invalid("error.wall-too-small-strong");
+        }
+        String warning = belowStrong ? "wall.strong-warning" : null;
         return new Result(true, null, width, height, warning);
     }
 }

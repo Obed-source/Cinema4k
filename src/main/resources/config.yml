@@ -17,8 +17,10 @@ video:
 wall:
   min-width: 2            # blocks; below this the selection is rejected
   min-height: 2
-  strong-width: 4         # recommended for strong quality; below this only a warning
-  strong-height: 3
+  strong-width: 4         # recommended for strong quality
+  strong-height: 3        # in strong mode, below this is rejected; otherwise only a warning
+  max-width: 15           # 15x9 blocks = 1920x1152 px = 1080p, the server-wide ceiling
+  max-height: 9           # a 4K screen (about 30x17 blocks, ~500 maps) is not supported
 
 audio:
   segment-seconds: 5
