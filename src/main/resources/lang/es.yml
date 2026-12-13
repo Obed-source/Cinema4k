@@ -1,0 +1,19 @@
+prefix: "&8[&bCinema4k&8] &7"
+room:
+  created: "Sala &e%room%&7 creada. Procesando video..."
+  ready: "La sala &e%room%&7 está lista."
+  full: "La sala &e%room%&7 está llena. Inicia la cuenta."
+  countdown: "La función empieza en &e%seconds%&7 segundos."
+  ended: "La sala &e%room%&7 terminó."
+  join: "&a%player%&7 entró a la sala."
+  leave: "&c%player%&7 salió de la sala."
+request:
+  sent: "Solicitud enviada a &e%room%&7."
+  received: "&e%player%&7 quiere entrar a &e%room%&7."
+teleport:
+  blocked: "No puedes teletransportarte mientras estás en una sala."
+error:
+  no-permission: "No tienes permiso."
+  wall-not-flat: "La pantalla debe ser un plano, no un cubo 3D."
+  wall-too-small: "Este muro es muy pequeño para la calidad seleccionada."
+  video-failed: "Falló el procesamiento del video: %reason%"

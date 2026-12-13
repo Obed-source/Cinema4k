@@ -1,0 +1,59 @@
+# Cinema4k configuration
+
+language: en            # en or es (see lang/)
+
+video:
+  source:
+    youtube: true       # Requires yt-dlp and ffmpeg on the host
+  fps: 20               # 20 = server tick rate. 30 sends packets off the main thread.
+  fit-mode: letterbox   # crop or letterbox
+  quality:
+    mode: standard      # standard or strong (strong limits wall resolution)
+  storage:
+    max-duration-minutes: 180
+    max-disk-gb: 20
+    unused-ttl-days: 14
+
+audio:
+  segment-seconds: 5
+  bitrate-kbps: 64
+  drift-correction-seconds: 10
+
+rooms:
+  public:
+    min-open-rooms: 1
+    max-rooms: 5
+    modes: [schedule, vote]   # owner may enable one or both
+  private:
+    join-requests-enabled-by-default: true
+    max-capacity: 5
+  inventory:
+    save-inventory-default: true   # owners and moderators are always forced to true
+  countdown-seconds: 10
+  after-end: keep-open            # keep-open or close-forever
+
+cosmetics:
+  particles-at-feet: true
+  hats: true
+  baby-pets: true
+
+rules:
+  no-pvp: true
+  no-drop: true
+  no-pickup: true
+  no-potions: true
+  no-food: false
+  no-block-break: true
+  no-block-place: true
+  no-fly: true
+  no-damage: false
+  no-mob-spawn: true
+  no-commands: false
+  no-chat-outside: false
+  no-vehicle: false
+  no-ender-pearls: true
+
+features:
+  allow-control-items: true
+  allow-seats: true
+  seats-mode: auto          # auto, armorstand, cushion, minecart

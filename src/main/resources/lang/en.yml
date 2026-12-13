@@ -1,0 +1,19 @@
+prefix: "&8[&bCinema4k&8] &7"
+room:
+  created: "Room &e%room%&7 created. Processing video..."
+  ready: "Room &e%room%&7 is ready."
+  full: "Room &e%room%&7 is full. Countdown starts."
+  countdown: "Movie starts in &e%seconds%&7 seconds."
+  ended: "Room &e%room%&7 has ended."
+  join: "&a%player%&7 joined the room."
+  leave: "&c%player%&7 left the room."
+request:
+  sent: "Join request sent to &e%room%&7."
+  received: "&e%player%&7 wants to join &e%room%&7."
+teleport:
+  blocked: "You cannot teleport while in a cinema room."
+error:
+  no-permission: "You do not have permission."
+  wall-not-flat: "The screen must be a flat plane, not a 3D cube."
+  wall-too-small: "This wall is too small for the selected quality."
+  video-failed: "Video processing failed: %reason%"

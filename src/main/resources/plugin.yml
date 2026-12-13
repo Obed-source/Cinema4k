@@ -1,0 +1,17 @@
+name: Cinema4k
+version: '${version}'
+main: io.github.obedsource.cinema4k.Cinema4kPlugin
+api-version: '1.13'
+folia-supported: true
+description: Cinema rooms with YouTube video and synced audio for Minecraft.
+authors: [Obed-source]
+commands:
+  cinema:
+    description: Cinema4k main command.
+    usage: /cinema <menu|list|setup|create|request>
+    aliases: [cine]
+permissions:
+  cinema.use:
+    default: true
+  cinema.admin:
+    default: op
