@@ -1,19 +1,71 @@
 prefix: "&8[&bCinema4k&8] &7"
-room:
-  created: "Sala &e%room%&7 creada. Procesando video..."
-  ready: "La sala &e%room%&7 está lista."
-  full: "La sala &e%room%&7 está llena. Inicia la cuenta."
-  countdown: "La función empieza en &e%seconds%&7 segundos."
-  ended: "La sala &e%room%&7 terminó."
-  join: "&a%player%&7 entró a la sala."
-  leave: "&c%player%&7 salió de la sala."
+usage: "Uso: /cinema <setup|create|list|join|request|leave|accept|deny|start|delete>"
+
+setup:
+  given: "Recibiste la vara selectora (vara de blaze) y la herramienta de entrada (ojo de ender)."
+  corner1: "Primera esquina en &e%x%, %y%, %z%&7."
+  corner2: "Segunda esquina en &e%x%, %y%, %z%&7."
+  entry: "Entrada establecida donde estás parado."
+
+create:
+  missing: "Primero selecciona las dos esquinas de la pantalla y la entrada."
+  invalid-name: "El nombre usa de 2 a 32 caracteres: a-z, 0-9, _ y -."
+  invalid-capacity: "La capacidad debe estar entre 1 y %max%."
+  exists: "Ya existe una sala con ese nombre."
+  done: "Sala &e%room%&7 creada."
+
+wall:
+  strong-warning: "La pantalla mide %width%x%height% bloques. Es pequeña para calidad strong."
+
+list:
+  header: "Salas:"
+  entry: "&e%room% &7[%visibility%] %members%/%capacity% &8(%state%)"
+
+join:
+  joined: "Entraste a &e%room%&7."
+  failed: "No se pudo entrar a la sala. Intenta de nuevo."
+  already-in: "Ya estás dentro de una sala."
+  full: "Esa sala está llena."
+  ended: "Esa sala ya terminó."
+  request-disabled: "Esta sala no acepta solicitudes de ingreso."
+  already-requested: "Ya enviaste una solicitud a esta sala."
+
 request:
   sent: "Solicitud enviada a &e%room%&7."
-  received: "&e%player%&7 quiere entrar a &e%room%&7."
+  received: "&e%player%&7 quiere entrar a &e%room%&7. Usa /cinema accept %room% %player%"
+  denied: "Tu solicitud para &e%room%&7 fue rechazada."
+
+accept:
+  ok: "Aceptaste a &e%player%&7 en &e%room%&7."
+  no-request: "Ese jugador no tiene solicitud pendiente."
+  not-online: "Ese jugador no está conectado."
+deny:
+  ok: "Rechazaste a &e%player%&7 para &e%room%&7."
+
+leave:
+  done: "Saliste de la sala."
+  none: "No estás en una sala."
+
+start:
+  ok: "Cuenta regresiva iniciada en &e%room%&7."
+  empty: "Todavía nadie está en esa sala."
+
+delete:
+  ok: "Sala &e%room%&7 eliminada."
+  occupied: "Vacía la sala antes de eliminarla."
+
+room:
+  not-found: "Esa sala no existe."
+  joined-broadcast: "&a%player%&7 entró a la sala."
+  countdown: "La función empieza en &e%seconds%&7 segundos."
+  started: "¡La función está empezando!"
+
 teleport:
   blocked: "No puedes teletransportarte mientras estás en una sala."
+
 error:
   no-permission: "No tienes permiso."
-  wall-not-flat: "La pantalla debe ser un plano, no un cubo 3D."
-  wall-too-small: "Este muro es muy pequeño para la calidad seleccionada."
+  players-only: "Solo los jugadores pueden usar este comando."
+  wall-not-flat: "La pantalla debe ser un plano, no una caja 3D."
+  wall-too-small: "La pantalla es muy pequeña. Necesita al menos 2x2 bloques."
   video-failed: "Falló el procesamiento del video: %reason%"

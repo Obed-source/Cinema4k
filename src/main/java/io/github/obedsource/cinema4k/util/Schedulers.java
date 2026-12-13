@@ -31,6 +31,16 @@ public final class Schedulers {
         return FOLIA;
     }
 
+    /** Runs a task once after the given delay, on the global/main thread. */
+    public static void runLater(Plugin plugin, long millis, Runnable task) {
+        long ticks = Math.max(1L, millis / 50L);
+        if (FOLIA) {
+            Bukkit.getGlobalRegionScheduler().runDelayed(plugin, t -> task.run(), ticks);
+        } else {
+            Bukkit.getScheduler().runTaskLater(plugin, task, ticks);
+        }
+    }
+
     /**
      * Runs the supplier on the player's owning thread and completes the returned future with its result.
      * If the player went offline before it could run, the future completes exceptionally.

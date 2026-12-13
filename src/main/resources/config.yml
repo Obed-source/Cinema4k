@@ -14,6 +14,12 @@ video:
     max-disk-gb: 20
     unused-ttl-days: 14
 
+wall:
+  min-width: 2            # blocks; below this the selection is rejected
+  min-height: 2
+  strong-width: 4         # recommended for strong quality; below this only a warning
+  strong-height: 3
+
 audio:
   segment-seconds: 5
   bitrate-kbps: 64
@@ -29,6 +35,8 @@ rooms:
     max-capacity: 5
   inventory:
     save-inventory-default: true   # owners and moderators are always forced to true
+  max-capacity: 5                 # hard cap for any room, set by the server
+  default-capacity: 5
   countdown-seconds: 10
   after-end: keep-open            # keep-open or close-forever
 

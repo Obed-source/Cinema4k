@@ -10,7 +10,10 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.Plugin;
 
-/** Loads lang/en.yml or lang/es.yml from the jar, with English as fallback for missing keys. */
+/**
+ * Loads lang/en.yml or lang/es.yml from the jar. Missing keys fall back to English,
+ * and then to the key name itself so nothing is ever silently blank.
+ */
 public final class Messages {
 
     private final YamlConfiguration lang;
@@ -22,13 +25,22 @@ public final class Messages {
         this.lang = "en".equalsIgnoreCase(code) ? fallback : load(plugin, code.toLowerCase());
     }
 
-    public String get(String key) {
+    /** Text without the prefix. Pairs of placeholder and value: {@code text(key, "%room%", "lobby")}. */
+    public String text(String key, String... pairs) {
         String value = lang.getString(key, fallback.getString(key, key));
+        for (int i = 0; i + 1 < pairs.length; i += 2) {
+            value = value.replace(pairs[i], pairs[i + 1]);
+        }
         return ChatColor.translateAlternateColorCodes('&', value);
     }
 
-    public void send(CommandSender to, String key) {
-        to.sendMessage(get("prefix") + get(key));
+    /** Text with the prefix, ready to send. */
+    public String format(String key, String... pairs) {
+        return text("prefix") + text(key, pairs);
+    }
+
+    public void send(CommandSender to, String key, String... pairs) {
+        to.sendMessage(format(key, pairs));
     }
 
     private static YamlConfiguration load(Plugin plugin, String code) {

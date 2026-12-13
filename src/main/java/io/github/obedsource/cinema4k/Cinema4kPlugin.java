@@ -5,28 +5,34 @@ import java.sql.SQLException;
 
 import org.bukkit.plugin.java.JavaPlugin;
 
+import io.github.obedsource.cinema4k.command.CinemaCommand;
 import io.github.obedsource.cinema4k.inventory.InventoryService;
 import io.github.obedsource.cinema4k.lang.Messages;
 import io.github.obedsource.cinema4k.listener.SessionListener;
+import io.github.obedsource.cinema4k.listener.SetupListener;
 import io.github.obedsource.cinema4k.listener.TeleportGuard;
+import io.github.obedsource.cinema4k.room.RoomRepository;
+import io.github.obedsource.cinema4k.room.RoomService;
 import io.github.obedsource.cinema4k.room.RoomSessions;
+import io.github.obedsource.cinema4k.room.Selections;
 import io.github.obedsource.cinema4k.storage.InventoryJournal;
+import io.github.obedsource.cinema4k.tool.Tools;
 
 /**
  * Entry point. Kept free of global scheduler calls so it stays Folia-safe.
- * Rooms, video, audio and commands are added as they are implemented.
+ * Video and audio are added on top of this.
  */
 public final class Cinema4kPlugin extends JavaPlugin {
 
     private InventoryJournal journal;
-    private RoomSessions sessions;
-    private InventoryService inventory;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
         Messages messages = new Messages(this);
-        sessions = new RoomSessions();
+        RoomSessions sessions = new RoomSessions();
+        Selections selections = new Selections();
+        Tools tools = new Tools(this);
 
         try {
             journal = new InventoryJournal(new File(getDataFolder(), "inventory.db"), getLogger());
@@ -36,15 +42,23 @@ public final class Cinema4kPlugin extends JavaPlugin {
             return;
         }
 
-        inventory = new InventoryService(this, journal, sessions);
+        InventoryService inventory = new InventoryService(this, journal, sessions);
+        RoomRepository repository = new RoomRepository(new File(getDataFolder(), "rooms.yml"), getLogger());
+        RoomService rooms = new RoomService(this, repository, sessions, inventory, messages);
+        rooms.load();
+
         journal.pendingCount().thenAccept(count -> {
             if (count > 0) {
-                getLogger().info(count + " inventory snapshot(s) pending restore; they will be applied on join.");
+                getLogger().info(count + " inventory snapshot(s) pending restore; applied on join.");
             }
         });
 
         getServer().getPluginManager().registerEvents(new TeleportGuard(sessions, messages), this);
-        getServer().getPluginManager().registerEvents(new SessionListener(inventory), this);
+        getServer().getPluginManager().registerEvents(new SessionListener(inventory, rooms), this);
+        getServer().getPluginManager().registerEvents(new SetupListener(tools, selections, messages), this);
+
+        CinemaCommand command = new CinemaCommand(this, messages, rooms, tools, selections);
+        getCommand("cinema").setExecutor(command);
 
         getLogger().info("Cinema4k " + getDescription().getVersion() + " enabled.");
     }

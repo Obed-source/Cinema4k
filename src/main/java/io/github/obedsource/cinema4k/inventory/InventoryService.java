@@ -68,6 +68,7 @@ public final class InventoryService {
                   if (saveInventory) {
                       restore(player);
                   }
+                  throw new java.util.concurrent.CompletionException(error);
               }
               return null;
           });

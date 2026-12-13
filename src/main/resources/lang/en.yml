@@ -1,19 +1,71 @@
 prefix: "&8[&bCinema4k&8] &7"
-room:
-  created: "Room &e%room%&7 created. Processing video..."
-  ready: "Room &e%room%&7 is ready."
-  full: "Room &e%room%&7 is full. Countdown starts."
-  countdown: "Movie starts in &e%seconds%&7 seconds."
-  ended: "Room &e%room%&7 has ended."
-  join: "&a%player%&7 joined the room."
-  leave: "&c%player%&7 left the room."
+usage: "Usage: /cinema <setup|create|list|join|request|leave|accept|deny|start|delete>"
+
+setup:
+  given: "You received the screen selector (blaze rod) and the entry point tool (ender eye)."
+  corner1: "First corner set to &e%x%, %y%, %z%&7."
+  corner2: "Second corner set to &e%x%, %y%, %z%&7."
+  entry: "Entry point set to where you are standing."
+
+create:
+  missing: "Select both screen corners and the entry point first."
+  invalid-name: "Room names use 2-32 characters: a-z, 0-9, _ and -."
+  invalid-capacity: "Capacity must be between 1 and %max%."
+  exists: "A room with that name already exists."
+  done: "Room &e%room%&7 created."
+
+wall:
+  strong-warning: "This screen is %width%x%height% blocks. That is small for strong quality."
+
+list:
+  header: "Rooms:"
+  entry: "&e%room% &7[%visibility%] %members%/%capacity% &8(%state%)"
+
+join:
+  joined: "You joined &e%room%&7."
+  failed: "The room could not be entered. Try again."
+  already-in: "You are already in a room."
+  full: "That room is full."
+  ended: "That room has ended."
+  request-disabled: "This room does not accept join requests."
+  already-requested: "You already sent a request to this room."
+
 request:
   sent: "Join request sent to &e%room%&7."
-  received: "&e%player%&7 wants to join &e%room%&7."
+  received: "&e%player%&7 wants to join &e%room%&7. Use /cinema accept %room% %player%"
+  denied: "Your request to join &e%room%&7 was denied."
+
+accept:
+  ok: "Accepted &e%player%&7 into &e%room%&7."
+  no-request: "That player has no pending request."
+  not-online: "That player is not online."
+deny:
+  ok: "Denied &e%player%&7 for &e%room%&7."
+
+leave:
+  done: "You left the room."
+  none: "You are not in a room."
+
+start:
+  ok: "Countdown started in &e%room%&7."
+  empty: "Nobody is in that room yet."
+
+delete:
+  ok: "Room &e%room%&7 deleted."
+  occupied: "Empty the room before deleting it."
+
+room:
+  not-found: "That room does not exist."
+  joined-broadcast: "&a%player%&7 joined the room."
+  countdown: "The movie starts in &e%seconds%&7 seconds."
+  started: "The movie is starting!"
+
 teleport:
   blocked: "You cannot teleport while in a cinema room."
+
 error:
   no-permission: "You do not have permission."
-  wall-not-flat: "The screen must be a flat plane, not a 3D cube."
-  wall-too-small: "This wall is too small for the selected quality."
+  players-only: "Only players can use this command."
+  wall-not-flat: "The screen must be a flat plane, not a 3D box."
+  wall-too-small: "This screen is too small. It needs at least 2x2 blocks."
   video-failed: "Video processing failed: %reason%"

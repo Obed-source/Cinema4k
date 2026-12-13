@@ -7,14 +7,20 @@ import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 
 import io.github.obedsource.cinema4k.inventory.InventoryService;
+import io.github.obedsource.cinema4k.room.RoomService;
 
-/** Restores pending inventories on join and drops room sessions on quit. */
+/**
+ * Join: applies any inventory left pending by a disconnect or crash.
+ * Quit: releases the player's room seat. The inventory snapshot stays in the journal.
+ */
 public final class SessionListener implements Listener {
 
     private final InventoryService inventory;
+    private final RoomService rooms;
 
-    public SessionListener(InventoryService inventory) {
+    public SessionListener(InventoryService inventory, RoomService rooms) {
         this.inventory = inventory;
+        this.rooms = rooms;
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -24,6 +30,6 @@ public final class SessionListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(PlayerQuitEvent event) {
-        inventory.onQuit(event.getPlayer().getUniqueId());
+        rooms.handleQuit(event.getPlayer().getUniqueId());
     }
 }
