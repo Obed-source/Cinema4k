@@ -24,24 +24,63 @@ import java.util.concurrent.TimeUnit;
 public final class VideoPipeline {
 
     public record Options(String ffmpeg, int width, int height, int fps, int segmentSeconds,
-                          boolean crop, int maxSeconds) {
+                          boolean crop, int maxSeconds, boolean ordered) {
     }
 
     public record Result(int frames, int segments, double durationSeconds, boolean hasAudio) {
     }
 
+    /** ffmpeg filter that fits the source into the screen size and sets the frame rate. */
+    static String filter(int width, int height, int fps, boolean crop) {
+        String scale = crop
+                ? "scale=" + width + ":" + height + ":force_original_aspect_ratio=increase,crop="
+                        + width + ":" + height
+                : "scale=" + width + ":" + height + ":force_original_aspect_ratio=decrease,pad="
+                        + width + ":" + height + ":(ow-iw)/2:(oh-ih)/2:black";
+        return scale + ",fps=" + fps + ",format=rgb24";
+    }
+
+    /**
+     * Prepares a source for playback without storing frames. Writes the mono Ogg audio segments
+     * and a manifest. Video frames are decoded from the source when a room plays.
+     */
+    public Result prepare(Path input, Path outDir, Options o) throws IOException, InterruptedException {
+        Files.createDirectories(outDir);
+        boolean hasAudio = extractAudio(o, input, outDir.resolve("audio"));
+        int audioSegments = hasAudio ? countSegments(outDir.resolve("audio")) : 0;
+
+        Properties manifest = new Properties();
+        manifest.setProperty("format", "c4k2-source");
+        manifest.setProperty("source", input.toAbsolutePath().toString());
+        manifest.setProperty("width", String.valueOf(o.width()));
+        manifest.setProperty("height", String.valueOf(o.height()));
+        manifest.setProperty("fps", String.valueOf(o.fps()));
+        manifest.setProperty("segment-seconds", String.valueOf(o.segmentSeconds()));
+        manifest.setProperty("max-seconds", String.valueOf(o.maxSeconds()));
+        manifest.setProperty("crop", String.valueOf(o.crop()));
+        manifest.setProperty("ordered", String.valueOf(o.ordered()));
+        manifest.setProperty("audio", String.valueOf(hasAudio));
+        manifest.setProperty("audio-segments", String.valueOf(audioSegments));
+        try (OutputStream out = Files.newOutputStream(outDir.resolve("manifest.properties"))) {
+            manifest.store(out, "Cinema4k playback manifest");
+        }
+        return new Result(0, audioSegments, 0, hasAudio);
+    }
+
+    private static int countSegments(Path dir) throws IOException {
+        try (var files = Files.list(dir)) {
+            return (int) files.filter(p -> p.getFileName().toString().endsWith(".ogg")).count();
+        }
+    }
+
+    /** Frame-by-frame conversion to stored segments. Kept for benchmarks; playback does not use it. */
     public Result process(Path input, Path outDir, Options o) throws IOException, InterruptedException {
         Path videoDir = outDir.resolve("video");
         Files.createDirectories(videoDir);
 
         int frameBytes = o.width() * o.height() * 3;
         int perSegment = o.fps() * o.segmentSeconds();
-        String scale = o.crop()
-                ? "scale=" + o.width() + ":" + o.height() + ":force_original_aspect_ratio=increase,crop="
-                        + o.width() + ":" + o.height()
-                : "scale=" + o.width() + ":" + o.height() + ":force_original_aspect_ratio=decrease,pad="
-                        + o.width() + ":" + o.height() + ":(ow-iw)/2:(oh-ih)/2:black";
-        String filter = scale + ",fps=" + o.fps() + ",format=rgb24";
+        String filter = filter(o.width(), o.height(), o.fps(), o.crop());
 
         List<String> cmd = List.of(o.ffmpeg(), "-hide_banner", "-loglevel", "error",
                 "-i", input.toString(), "-an", "-t", String.valueOf(o.maxSeconds()),
@@ -56,7 +95,9 @@ public final class VideoPipeline {
         byte[] rgb = new byte[frameBytes];
         try (InputStream in = process.getInputStream()) {
             while (readFully(in, rgb)) {
-                batch.add(MapDither.dither(rgb, o.width(), o.height()));
+                batch.add(o.ordered()
+                        ? MapDither.ditherOrdered(rgb, o.width(), o.height())
+                        : MapDither.dither(rgb, o.width(), o.height()));
                 frames++;
                 if (batch.size() == perSegment) {
                     SegmentCodec.write(videoDir.resolve(segmentName(segments)), o.width(), o.height(),

@@ -91,6 +91,63 @@ public final class MapDither {
         return out;
     }
 
+    private static final int[][] BAYER = {
+        {0, 32, 8, 40, 2, 34, 10, 42},
+        {48, 16, 56, 24, 50, 18, 58, 26},
+        {12, 44, 4, 36, 14, 46, 6, 38},
+        {60, 28, 52, 20, 62, 30, 54, 22},
+        {3, 35, 11, 43, 1, 33, 9, 41},
+        {51, 19, 59, 27, 49, 17, 57, 25},
+        {15, 47, 7, 39, 13, 45, 5, 37},
+        {63, 31, 55, 23, 61, 29, 53, 21}
+    };
+
+    /** Half-width of the ordered-dither offset, in 8-bit channel units. */
+    private static final float ORDERED_AMPLITUDE = 16f;
+
+    /**
+     * Ordered (Bayer 8x8) dithering. The pattern is fixed per pixel position, so a static area of the
+     * picture produces the same palette indexes frame after frame. That keeps the inter-frame delta
+     * mostly zero, which is what makes the segment files small. Floyd-Steinberg does not have this
+     * property: its error spreads and changes almost every pixel on every frame.
+     */
+    public static byte[] ditherOrdered(byte[] rgb, int width, int height) {
+        int n = width * height;
+        byte[] out = new byte[n];
+        // Integer offsets: the same as (bayer/64 - 0.5) * 2 * amplitude, scaled by 64 to stay in ints.
+        int[] offsets = new int[64];
+        for (int i = 0; i < 64; i++) {
+            offsets[i] = (int) ((i / 64f - 0.5f) * 2f * ORDERED_AMPLITUDE * 64f);
+        }
+        for (int y = 0; y < height; y++) {
+            int row = y * width;
+            for (int x = 0; x < width; x++) {
+                int p = row + x;
+                int src = p * 3;
+                int t = offsets[BAYER_FLAT[((y & 7) << 3) | (x & 7)]] >> 6;
+                int r = clampFast(Byte.toUnsignedInt(rgb[src]) + t);
+                int g = clampFast(Byte.toUnsignedInt(rgb[src + 1]) + t);
+                int b = clampFast(Byte.toUnsignedInt(rgb[src + 2]) + t);
+                out[p] = LOOKUP[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+            }
+        }
+        return out;
+    }
+
+    private static final int[] BAYER_FLAT = new int[64];
+
+    static {
+        for (int y = 0; y < 8; y++) {
+            for (int x = 0; x < 8; x++) {
+                BAYER_FLAT[(y << 3) | x] = BAYER[y][x];
+            }
+        }
+    }
+
+    private static int clampFast(int v) {
+        return v < 0 ? 0 : (v > 255 ? 255 : v);
+    }
+
     private static void add(float[] r, float[] g, float[] b, int p, float dr, float dg, float db) {
         r[p] += dr;
         g[p] += dg;

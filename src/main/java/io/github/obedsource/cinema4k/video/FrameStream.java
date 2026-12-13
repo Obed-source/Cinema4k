@@ -1,0 +1,60 @@
+package io.github.obedsource.cinema4k.video;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Path;
+import java.util.List;
+
+/**
+ * Decodes a source video on demand: ffmpeg scales each frame to the screen size and writes raw RGB,
+ * and this class dithers it into map palette indexes. Nothing is stored per frame.
+ *
+ * <p>Pause, seek and resume work by closing the stream and opening a new one at the target time.
+ * ffmpeg seeks quickly with {@code -ss} before the input, so restarting at the nearest segment
+ * boundary costs well under a second.
+ */
+public final class FrameStream implements AutoCloseable {
+
+    private final Process process;
+    private final InputStream in;
+    private final int width;
+    private final int height;
+    private final boolean ordered;
+    private final byte[] rgb;
+
+    public FrameStream(String ffmpeg, Path input, double startSeconds, int width, int height,
+                       int fps, boolean crop, boolean ordered) throws IOException {
+        this.width = width;
+        this.height = height;
+        this.ordered = ordered;
+        this.rgb = new byte[width * height * 3];
+        List<String> cmd = List.of(ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-ss", String.format(java.util.Locale.ROOT, "%.3f", Math.max(0, startSeconds)),
+                "-i", input.toString(), "-an",
+                "-vf", VideoPipeline.filter(width, height, fps, crop),
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-");
+        this.process = new ProcessBuilder(cmd)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start();
+        this.in = process.getInputStream();
+    }
+
+    /** Next frame as palette indexes, or null at the end of the video. */
+    public byte[] next() throws IOException {
+        if (!VideoPipeline.readFully(in, rgb)) {
+            return null;
+        }
+        return ordered
+                ? MapDither.ditherOrdered(rgb, width, height)
+                : MapDither.dither(rgb, width, height);
+    }
+
+    public boolean isAlive() {
+        return process.isAlive();
+    }
+
+    @Override
+    public void close() {
+        process.destroyForcibly();
+    }
+}

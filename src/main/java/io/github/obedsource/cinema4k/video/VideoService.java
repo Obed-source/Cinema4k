@@ -2,7 +2,9 @@ package io.github.obedsource.cinema4k.video;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -92,9 +94,12 @@ public final class VideoService {
                 config.getInt("video.fps", 20),
                 config.getInt("audio.segment-seconds", 5),
                 "crop".equalsIgnoreCase(config.getString("video.fit-mode", "letterbox")),
-                config.getInt("video.storage.max-duration-minutes", 180) * 60);
+                config.getInt("video.storage.max-duration-minutes", 180) * 60,
+                !"floyd".equalsIgnoreCase(config.getString("video.dither", "ordered")));
 
-        new VideoPipeline().process(source, out, options);
+        // Keep the source file: frames are decoded from it when the room plays.
+        Path kept = Files.move(source, out.resolve(source.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+        new VideoPipeline().prepare(kept, out, options);
         deleteTree(work.toFile());
         return new Job(Status.READY, null);
     }

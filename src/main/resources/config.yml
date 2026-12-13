@@ -8,7 +8,8 @@ video:
   ytdlp-path: yt-dlp    # full path if it is not on PATH
   ffmpeg-path: ffmpeg
   max-source-height: 1080
-  fps: 20               # 20 = server tick rate. 30 sends packets off the main thread.
+  dither: ordered       # ordered (small files, stable) or floyd (smoother, much larger files)
+  fps: 15               # 1080p decodes at ~14 fps on a single core; 20 needs a smaller screen.
   fit-mode: letterbox   # crop or letterbox
   quality:
     mode: standard      # standard or strong (strong limits wall resolution)
