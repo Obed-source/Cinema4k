@@ -5,12 +5,18 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -30,9 +36,17 @@ import io.github.obedsource.cinema4k.video.FrameStream;
 /**
  * Plays a room's video on its wall and its audio through a resource pack.
  *
- * <p>Sync model: a decoding thread fills a {@link FrameBuffer}. One main-thread task runs every tick.
- * It takes the newest frame, hands it to the whole wall, and starts the audio on the same tick the
- * first frame appears. Every tile therefore draws the same frame, and the sound starts with the picture.
+ * <p>Sync model: one clock per playback. Frame i is due at start + i / fps. The decoding thread
+ * publishes frames on that clock and skips any it is behind on.
+ *
+ * <p>Two ways to get pixels to players:
+ * <ul>
+ *   <li>NMS (when available): the decoding thread sends patches of the changed area straight to
+ *       each viewer. No renderer is attached to the maps, so Minecraft's item frame sync cannot
+ *       overwrite them.</li>
+ *   <li>Bukkit fallback: the main thread sends whole changed tiles with {@code Player.sendMap},
+ *       once per tick (at most 20 per second).</li>
+ * </ul>
  */
 public final class PlaybackService {
 
@@ -40,18 +54,29 @@ public final class PlaybackService {
         final Wall wall;
         final FrameBuffer buffer = new FrameBuffer();
         final FrameStream stream;
-        final List<Player> members;
+        final List<Integer> mapIds;
+        final PatchSender patches;
+        final List<Player> startMembers;
+        final AtomicBoolean needsKeyframe = new AtomicBoolean(true);
+        final AtomicLong sendNanos = new AtomicLong();
+        final AtomicLong sentBytes = new AtomicLong();
         Thread thread;
         BukkitTask tick;
         int ticks;
         long lastSent;
         boolean audioStarted;
         volatile boolean finished;
+        /** Read by the decoding thread (NMS path); replaced by the main thread every few ticks. */
+        volatile List<Player> viewers;
+        Set<UUID> knownViewers = new HashSet<>();
 
-        Session(Wall wall, FrameStream stream, List<Player> members) {
+        Session(Wall wall, FrameStream stream, List<Player> members, PatchSender patches, List<Integer> mapIds) {
             this.wall = wall;
             this.stream = stream;
-            this.members = members;
+            this.startMembers = members;
+            this.patches = patches;
+            this.mapIds = mapIds;
+            this.viewers = members;
         }
     }
 
@@ -65,11 +90,17 @@ public final class PlaybackService {
     });
     private final Map<String, ResourcePackServer.Pack> packsByRoom = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    private volatile Function<String, Collection<Player>> memberSource = id -> List.of();
 
     public PlaybackService(Plugin plugin, Messages messages, ResourcePackServer packs) {
         this.plugin = plugin;
         this.messages = messages;
         this.packs = packs;
+    }
+
+    /** Who is in a room right now. Set by the plugin so late joiners receive the picture too. */
+    public void setMemberSource(Function<String, Collection<Player>> source) {
+        this.memberSource = source;
     }
 
     /** Builds the room's audio pack in the background, then sends it to everyone in the room. */
@@ -124,11 +155,17 @@ public final class PlaybackService {
                 Math.max(room.corner1().getBlockZ(), room.corner2().getBlockZ())};
         BlockFace side = viewerSide(room.entry(), min, max);
 
+        PatchSender patches = plugin.getConfig().getBoolean("video.nms", true) ? PatchSender.nmsOrNull() : null;
+        if (patches == null) {
+            plugin.getLogger().info("Cinema4k: using the Bukkit map path (about 20 fps max).");
+        }
+
         int cols = width / Wall.TILE;
         int rows = height / Wall.TILE;
         MapView[] existing = reusableMaps(room.id(), cols * rows);
-        Wall wall = Wall.build(world, min, max, side, cols, rows, existing);
-        saveMapIds(room.id(), wall.mapIds());
+        Wall wall = Wall.build(world, min, max, side, cols, rows, existing, patches == null);
+        List<Integer> mapIds = wall.mapIds();
+        saveMapIds(room.id(), mapIds);
 
         FrameStream stream;
         try {
@@ -140,9 +177,8 @@ public final class PlaybackService {
             return;
         }
 
-        // One session object shared by the decoder and the tick, so both use the same frame buffer.
         long frameNanos = 1_000_000_000L / Math.max(1, fps);
-        Session active = new Session(wall, stream, List.copyOf(members));
+        Session active = new Session(wall, stream, List.copyOf(members), patches, mapIds);
         active.thread = new Thread(() -> decodeLoop(room.id(), active, frameNanos),
                 "Cinema4k-Decode-" + room.id());
         active.thread.setDaemon(true);
@@ -152,7 +188,7 @@ public final class PlaybackService {
         active.tick = Bukkit.getScheduler().runTaskTimer(plugin, () -> tick(room.id(), active), 1L, 1L);
     }
 
-    /** Runs every server tick on the main thread. Sets the wall's frame and starts the audio. */
+    /** Runs every server tick on the main thread. Refreshes viewers, sets the wall frame, starts the audio. */
     private void tick(String roomId, Session session) {
         if (sessions.get(roomId) != session) {
             if (session.tick != null) {
@@ -160,41 +196,67 @@ public final class PlaybackService {
             }
             return;
         }
-        FrameBuffer.Snapshot snapshot = session.buffer.latest();
-        if (snapshot == null) {
-            return;
-        }
-        session.wall.setCurrent(snapshot);
-        if (snapshot.version() != session.lastSent) {
-            // Send only the tiles that changed. If a frame was missed, the diff is not enough: send all.
-            boolean[] changed = snapshot.version() == session.lastSent + 1
-                    ? snapshot.changed()
-                    : Wall.allTiles(session.wall.cols() * session.wall.rows());
-            session.wall.sendChanged(session.members, changed);
-            session.lastSent = snapshot.version();
-        }
         session.ticks++;
-        if (session.ticks % 100 == 0) {
-            long render = session.wall.drainRenderNanos();
-            plugin.getLogger().info("Cinema4k playback " + roomId + ": frame " + snapshot.version()
-                    + ", render " + (render / 1_000_000L) + " ms over the last 100 ticks.");
+        if (session.ticks % 10 == 1) {
+            refreshViewers(roomId, session);
         }
-        if (!session.audioStarted) {
-            session.audioStarted = true;
-            ResourcePackServer.Pack pack = packsByRoom.get(roomId);
-            if (pack == null) {
-                plugin.getLogger().warning("No audio pack ready for " + roomId + "; the movie plays without sound.");
-            } else {
-                for (Player p : session.members) {
-                    if (p.isOnline()) {
-                        p.playSound(p.getLocation(), pack.soundKey(), SoundCategory.MASTER, 1f, 1f);
-                    }
-                }
+
+        FrameBuffer.Snapshot snapshot = session.buffer.latest();
+        if (snapshot != null) {
+            session.wall.setCurrent(snapshot);
+            if (session.patches == null && snapshot.version() != session.lastSent) {
+                // Bukkit path: send changed tiles. If a frame was missed, the diff is not enough: send all.
+                boolean[] changed = snapshot.version() == session.lastSent + 1
+                        ? snapshot.changed()
+                        : Wall.allTiles(session.wall.cols() * session.wall.rows());
+                session.wall.sendChanged(session.viewers, changed);
+            }
+            session.lastSent = snapshot.version();
+
+            if (session.ticks % 100 == 0) {
+                long render = session.wall.drainRenderNanos();
+                long send = session.sendNanos.getAndSet(0);
+                long bytes = session.sentBytes.getAndSet(0);
+                plugin.getLogger().info("Cinema4k playback " + roomId + ": frame " + snapshot.version()
+                        + ", render " + (render / 1_000_000L) + " ms, send " + (send / 1_000_000L)
+                        + " ms, sent " + (bytes / 1024) + " KB over the last 100 ticks"
+                        + (session.patches != null ? " (NMS)" : " (Bukkit)") + ".");
+            }
+            if (!session.audioStarted) {
+                session.audioStarted = true;
+                startAudio(roomId, session);
             }
         }
         if (session.finished) {
             stop(roomId);
         }
+    }
+
+    private void startAudio(String roomId, Session session) {
+        ResourcePackServer.Pack pack = packsByRoom.get(roomId);
+        if (pack == null) {
+            plugin.getLogger().warning("No audio pack ready for " + roomId + "; the movie plays without sound.");
+            return;
+        }
+        for (Player p : session.viewers) {
+            if (p.isOnline()) {
+                p.playSound(p.getLocation(), pack.soundKey(), SoundCategory.MASTER, 1f, 1f);
+            }
+        }
+    }
+
+    /** Updates the viewer list. A player who was not in the room before gets a full keyframe. */
+    private void refreshViewers(String roomId, Session session) {
+        List<Player> now = List.copyOf(memberSource.apply(roomId));
+        Set<UUID> ids = new HashSet<>();
+        for (Player p : now) {
+            ids.add(p.getUniqueId());
+            if (!session.knownViewers.contains(p.getUniqueId())) {
+                session.needsKeyframe.set(true);
+            }
+        }
+        session.knownViewers = ids;
+        session.viewers = now;
     }
 
     /** Stops the room's playback and removes its screen. Must be called on the main thread. */
@@ -232,8 +294,10 @@ public final class PlaybackService {
         int cols = session.wall.cols();
         int rows = session.wall.rows();
         int width = session.wall.pixelWidth();
+        int keyframeEvery = (int) Math.max(1, 2_000_000_000L / frameNanos);
         long start = -1;
         long index = 0;
+        long published = 0;
         byte[] previous = null;
         try {
             while (sessions.containsKey(roomId) && session.stream.read()) {
@@ -253,7 +317,16 @@ public final class PlaybackService {
                 byte[] pixels = session.stream.dither();
                 boolean[] changed = Wall.changedTiles(previous, pixels, width, cols, rows);
                 session.buffer.publish(pixels, changed);
+
+                if (session.patches != null) {
+                    boolean keyframe = previous == null || published % keyframeEvery == 0
+                            || session.needsKeyframe.getAndSet(false);
+                    long sendStart = System.nanoTime();
+                    sendPatches(session, previous, pixels, changed, width, keyframe);
+                    session.sendNanos.addAndGet(System.nanoTime() - sendStart);
+                }
                 previous = pixels;
+                published++;
             }
         } catch (IOException e) {
             plugin.getLogger().warning("Playback stopped for " + roomId + ": " + e.getMessage());
@@ -262,6 +335,65 @@ public final class PlaybackService {
         }
         // The video ended or failed. The tick task removes the screen on the main thread.
         session.finished = true;
+    }
+
+    /** Sends the changed area of each changed tile (or the whole tile on a keyframe) to every viewer. */
+    private static void sendPatches(Session s, byte[] previous, byte[] next, boolean[] changed,
+                                    int width, boolean keyframe) {
+        List<Player> viewers = s.viewers;
+        if (viewers.isEmpty()) {
+            return;
+        }
+        int cols = s.wall.cols();
+        int rows = s.wall.rows();
+        int tile = Wall.TILE;
+        for (int ty = 0; ty < rows; ty++) {
+            for (int tx = 0; tx < cols; tx++) {
+                int index = ty * cols + tx;
+                if (!keyframe && !changed[index]) {
+                    continue;
+                }
+                int base = ty * tile * width + tx * tile;
+                int minX = tile;
+                int minY = tile;
+                int maxX = -1;
+                int maxY = -1;
+                if (keyframe) {
+                    minX = 0;
+                    minY = 0;
+                    maxX = tile - 1;
+                    maxY = tile - 1;
+                } else {
+                    for (int y = 0; y < tile; y++) {
+                        int row = base + y * width;
+                        for (int x = 0; x < tile; x++) {
+                            if (previous[row + x] != next[row + x]) {
+                                if (x < minX) minX = x;
+                                if (x > maxX) maxX = x;
+                                if (y < minY) minY = y;
+                                if (y > maxY) maxY = y;
+                            }
+                        }
+                    }
+                }
+                if (maxX < 0) {
+                    continue;
+                }
+                int w = maxX - minX + 1;
+                int h = maxY - minY + 1;
+                byte[] patch = new byte[w * h];
+                for (int y = 0; y < h; y++) {
+                    System.arraycopy(next, base + (minY + y) * width + minX, patch, y * w, w);
+                }
+                int mapId = s.mapIds.get(index);
+                for (Player p : viewers) {
+                    if (p.isOnline()) {
+                        s.patches.sendPatch(p, mapId, minX, minY, w, h, patch);
+                        s.sentBytes.addAndGet(patch.length);
+                    }
+                }
+            }
+        }
     }
 
     /** Map ids saved for this room, reused so each playback does not create new map files. */

@@ -72,6 +72,7 @@ public final class Cinema4kPlugin extends JavaPlugin {
                     getConfig().getInt("video.pack-port", 25580),
                     getConfig().getString("video.pack-public-url", "http://127.0.0.1:25580"));
             playback = new PlaybackService(this, messages, packs);
+            playback.setMemberSource(rooms::onlineMembers);
             rooms.setPlaybackHooks(playback::sendPack, playback::start);
         } catch (IOException e) {
             getLogger().warning("Playback disabled: the resource pack server could not start (" + e.getMessage() + ").");

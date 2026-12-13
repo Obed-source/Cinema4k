@@ -73,7 +73,7 @@ public final class Wall {
      * @param rows       tiles down
      */
     public static Wall build(World world, int[] min, int[] max, BlockFace viewerSide,
-                             int cols, int rows, MapView[] existing) {
+                             int cols, int rows, MapView[] existing, boolean renderers) {
         Wall wall = new Wall();
         wall.cols = cols;
         wall.rows = rows;
@@ -106,7 +106,9 @@ public final class Wall {
                     view.removeRenderer(r);
                 }
                 view.setTrackingPosition(false);
-                view.addRenderer(new TileRenderer(wall, row * cols + col, cols * TILE, col * TILE, row * TILE));
+                if (renderers) {
+                    view.addRenderer(new TileRenderer(wall, row * cols + col, cols * TILE, col * TILE, row * TILE));
+                }
                 wall.views.add(view);
 
                 ItemStack map = new ItemStack(Material.FILLED_MAP);

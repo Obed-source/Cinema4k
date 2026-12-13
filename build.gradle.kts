@@ -20,6 +20,8 @@ repositories {
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:1.21.4-R0.1-SNAPSHOT")
+    // Compile-only: the NMS map packets used by the fast playback path. Not shipped in the jar.
+    compileOnly("io.papermc.paper:paper-server:1.21.4-R0.1-SNAPSHOT")
     implementation("org.xerial:sqlite-jdbc:3.46.1.3")
 }
 
