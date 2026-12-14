@@ -52,6 +52,18 @@ final class NmsMapSender implements PatchSender {
         return channel.isActive() && channel.isWritable();
     }
 
+    @Override
+    public long pendingBytes(Player p) {
+        Channel channel = channel(p);
+        if (!channel.isActive()) {
+            return 0;
+        }
+        long high = channel.config().getWriteBufferWaterMark().high();
+        return channel.isWritable()
+                ? Math.max(0, high - channel.bytesBeforeUnwritable())
+                : high + channel.bytesBeforeWritable();
+    }
+
     private static Channel channel(Player p) {
         return ((CraftPlayer) p).getHandle().connection.connection.channel;
     }

@@ -19,6 +19,11 @@ public interface PatchSender {
     /** False while the player's connection still has unsent data queued. Skip frames for them. */
     boolean ready(Player p);
 
+    /** Bytes still waiting to leave the server on the player's connection (0 when unknown). */
+    default long pendingBytes(Player p) {
+        return 0;
+    }
+
     /** The NMS sender, or null when this server does not expose Mojang-mapped Paper classes. */
     static PatchSender nmsOrNull() {
         try {

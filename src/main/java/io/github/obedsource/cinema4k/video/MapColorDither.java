@@ -106,6 +106,7 @@ public final class MapColorDither {
     private byte[] previousRgb;   // last frame's source colours, copied (the caller reuses its buffer)
     private byte[] previousOut;   // last frame's palette indexes (returned to the caller, never changed)
     private byte[] prevAdj;       // last frame's error-adjusted colours, 3 bytes per pixel
+    private byte[] spareAdj;      // the other buffer: becomes this frame's colours
     private float[] err;         // 3 floats per pixel, reused between frames
     private int bands;
 
@@ -133,7 +134,12 @@ public final class MapColorDither {
         Tuning t = base.adaptive() ? tuneFor(rgb) : Tuning.of(base);
         boolean useTemporal = t.temporal && prevAdj != null && previousOut != null;
         float strength = (float) t.strength;
-        byte[] curAdj = new byte[n * 3];
+        // Two colour buffers swap roles each frame instead of allocating 3 bytes per pixel every frame
+        // (with a large wall that garbage alone caused collector pauses: the picture stopped dead).
+        if (spareAdj == null || spareAdj.length != n * 3 || spareAdj == prevAdj) {
+            spareAdj = new byte[n * 3];
+        }
+        byte[] curAdj = spareAdj;
 
         IntStream.range(0, bands).parallel().forEach(band -> {
             int y0 = band * h / bands;
@@ -181,6 +187,7 @@ public final class MapColorDither {
             previousRgb = new byte[rgb.length];
         }
         System.arraycopy(rgb, 0, previousRgb, 0, rgb.length);
+        spareAdj = prevAdj;
         prevAdj = curAdj;
         previousOut = out;
         return out;

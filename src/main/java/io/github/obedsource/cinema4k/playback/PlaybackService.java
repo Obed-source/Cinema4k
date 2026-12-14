@@ -73,7 +73,7 @@ public final class PlaybackService implements Listener {
     /** Opens the decoder at a given time in the video. Used to jump after a long stall. */
     @FunctionalInterface
     private interface Reopen {
-        FrameStream at(double seconds) throws IOException;
+        FrameStream at(double seconds, int fps) throws IOException;
     }
 
     private static final class Session {
@@ -112,6 +112,12 @@ public final class PlaybackService implements Listener {
         boolean audioStarted;
         /** Set by the decoding thread once frame 0 is on the wall. */
         volatile long firstFrameNanos;
+        /** Set by the sender thread once frame 0 has been written to every viewer's connection. */
+        volatile long firstSentNanos;
+        /** Decoding rate in use now (lowered automatically when the server cannot keep up). */
+        volatile int decodeFps;
+        /** How far the picture was behind the sound at the last frame, in ms. */
+        volatile long lagMs;
         /** The shared clock: the instant the sound was started. 0 until then. */
         volatile long t0;
         volatile boolean finished;
@@ -393,6 +399,9 @@ public final class PlaybackService implements Listener {
                 long start = System.nanoTime();
                 sendFrame(session, frame.pixels(), frame.published());
                 session.sendNanos.addAndGet(System.nanoTime() - start);
+                if (frame.published() == 0) {
+                    session.firstSentNanos = System.nanoTime();
+                }
             }
         } catch (Throwable t) {
             plugin.getLogger().log(Level.SEVERE, "Cinema4k sender crashed for " + roomId, t);
@@ -420,7 +429,7 @@ public final class PlaybackService implements Listener {
         int h = assets.rows() * GlyphCodebook.TILE;
         FrameStream stream;
         try {
-            stream = new FrameStream(ffmpeg, source, 0, w, h, fps, crop, true);
+            stream = new FrameStream(ffmpeg, source, 0, w, h, fps, crop, true, transport());
         } catch (IOException e) {
             members.forEach(p -> messages.send(p, "video.failed", "%reason%", "ffmpeg did not start"));
             return null;
@@ -433,7 +442,7 @@ public final class PlaybackService implements Listener {
                 + assets.rows() + " tiles (" + w + "x" + h + " px) at " + fps + " fps.");
         screen.setBudget(config().getInt("video.glyph.max-kb-per-viewer", 0) * 1024L);
         Session session = new Session(null, screen, encoder, stream, List.copyOf(members), null, List.of());
-        session.reopen = at -> new FrameStream(ffmpeg, source, at, w, h, fps, crop, true);
+        session.reopen = (at, f) -> new FrameStream(ffmpeg, source, at, w, h, f, crop, true, transport());
         return session;
     }
 
@@ -453,7 +462,7 @@ public final class PlaybackService implements Listener {
         saveMapIds(room.id(), mapIds);
         FrameStream stream;
         try {
-            stream = new FrameStream(ffmpeg, source, 0, width, height, fps, crop, ordered);
+            stream = new FrameStream(ffmpeg, source, 0, width, height, fps, crop, ordered, transport());
         } catch (IOException e) {
             wall.remove();
             members.forEach(p -> messages.send(p, "video.failed", "%reason%", "ffmpeg did not start"));
@@ -466,11 +475,8 @@ public final class PlaybackService implements Listener {
         int refreshPerSecond = Math.max(0, config().getInt("video.maps.refresh-tiles-per-second", 30));
         session.refreshEvery = refreshPerSecond == 0 ? Integer.MAX_VALUE : Math.max(1, Math.round(fps / (float) refreshPerSecond));
         session.stale = new int[cols * rows];
-        session.reopen = at -> {
-            FrameStream fresh = new FrameStream(ffmpeg, source, at, width, height, fps, crop, ordered);
-            fresh.setColorizer(new MapColorDither(mapDitherSettings()));
-            return fresh;
-        };
+        // The colour state (last frame) moves to the new decoder in decodeLoop, so a reopen does not churn.
+        session.reopen = (at, f) -> new FrameStream(ffmpeg, source, at, width, height, f, crop, ordered, transport());
         return session;
     }
 
@@ -569,7 +575,8 @@ public final class PlaybackService implements Listener {
             plugin.getLogger().info("Cinema4k playback " + roomId + ": " + (shown / 5.0) + " fps shown, render "
                     + (render / 1_000_000L) + " ms, send " + (send / 1_000_000L) + " ms, sent " + (bytes / 1024)
                     + " KB, skipped " + skippedFrames + " frames, " + notReady
-                    + " viewer-frames waited over the last 100 ticks"
+                    + " viewer-frames waited over the last 100 ticks, decoding at " + session.decodeFps
+                    + " fps, picture " + session.lagMs + " ms behind the sound"
                     + (session.patches != null ? " (NMS)" : " (Bukkit)") + ".");
         }
     }
@@ -737,69 +744,79 @@ public final class PlaybackService implements Listener {
     // ---------------------------------------------------------------- decode
 
     /**
-     * Shows frame 0 and holds it until the sound starts (t0). Then frame i is due at
-     * t0 + offset + i / fps. Behind the clock, the loop drops frames without converting them and
-     * reopens the decoder after a long stall, so the picture stays with the audio.
+     * Plays the video on the shared clock.
+     *
+     * <ol>
+     *   <li>Frame 0 is sent, and the loop waits until it has really left the server for every viewer
+     *       (a whole wall is several MB). Only then does the tick start the sound: t0.</li>
+     *   <li>Each frame is due at {@code t0 + offset + its video time}. The video time comes from the
+     *       frame itself, never from a counter, so a skipped or slow frame cannot shift the timeline.</li>
+     *   <li>Behind the clock with a newer frame already decoded: the late frame is dropped.</li>
+     *   <li>Behind with nothing newer (the decoder itself is too slow): showing every late frame is what
+     *       made the video run in slow motion. Instead, after 1.5 s of that, the decoder is reopened at
+     *       the sound's position with a lower frame rate, step by step down to video.maps.min-fps.</li>
+     *   <li>More than video.sync.hard-seek-seconds behind: reopen at the sound's position.</li>
+     * </ol>
      */
     private void decodeLoop(String roomId, Session session, int fps) {
-        long frameNanos = 1_000_000_000L / fps;
-        int maxSkipInRow = Math.max(1, fps / 5);
-        int skippedInRow = 0;
         long offset = config().getLong("audio.offset-ms", 0) * 1_000_000L;
-        long index = 0;
+        long hardSeekNanos = (long) (config().getDouble("video.sync.hard-seek-seconds", 2.0) * 1e9);
+        int minFps = Math.max(1, config().getInt("video.maps.min-fps", 15));
+        long adaptAfterNanos = 1_500_000_000L;
         long published = 0;
         byte[] previous = null;
+        session.decodeFps = fps;
         try {
-            // Frame 0: shown at once, then held still until the sound starts.
+            // Frame 0: shown at once, then held still until it has reached the viewers and the sound starts.
             if (!session.stream.read()) {
                 session.finished = true;
                 return;
             }
             previous = showFrame(session, null, published++);
+            waitForFirstFrameDelivery(roomId, session);
             session.firstFrameNanos = System.nanoTime();
             while (session.t0 == 0 && sessions.get(roomId) == session) {
-                LockSupport.parkNanos(20_000_000L);
+                LockSupport.parkNanos(5_000_000L);
                 if (session.glyphMode()) {
                     pushGlyphs(session); // spawns the screen for viewers whose pack just loaded
                 }
             }
-            index = 1;
-            long hardSeekNanos = (long) (config().getDouble("video.sync.hard-seek-seconds", 2.0) * 1e9);
+            long behindSince = 0;
             while (sessions.get(roomId) == session && session.stream.read()) {
+                FrameStream stream = session.stream;
+                long frameNanos = 1_000_000_000L / stream.fps();
                 long now = System.nanoTime();
-                long due = session.t0 + offset + index * 1_000_000_000L / fps;
+                long due = session.t0 + offset + (long) (stream.frameTime() * 1e9);
                 long late = now - due;
-                if (late > hardSeekNanos && session.reopen != null) {
-                    // Far behind the sound (a stall, a slow scene): reopen the decoder where the sound is now,
-                    // instead of racing through seconds of frames. Like MCCinema's hard seek.
+                session.lagMs = Math.max(0, late / 1_000_000L);
+
+                boolean tooSlow = behindSince != 0 && now - behindSince > adaptAfterNanos
+                        && late > 250_000_000L && stream.fps() > minFps;
+                if ((late > hardSeekNanos || tooSlow) && session.reopen != null) {
+                    int nextFps = tooSlow ? Math.max(minFps, Math.round(stream.fps() * 0.75f)) : stream.fps();
                     double at = Math.max(0, (now - session.t0 - offset) / 1e9);
-                    FrameStream old = session.stream;
-                    session.stream = session.reopen.at(at);
-                    old.close();
-                    index = Math.round(at * fps);
-                    session.skipped.addAndGet((long) (late / frameNanos));
+                    FrameStream fresh = session.reopen.at(at, nextFps);
+                    fresh.setColorizer(stream.colorizer());
+                    session.stream = fresh;
+                    stream.close();
+                    session.decodeFps = nextFps;
+                    behindSince = 0;
                     plugin.getLogger().info("Cinema4k: room " + roomId + " was " + (late / 1_000_000L)
-                            + " ms behind; decoder reopened at " + String.format(java.util.Locale.ROOT, "%.1f", at) + " s.");
-                    if (!session.stream.read()) {
-                        break;
-                    }
-                    previous = showFrame(session, previous, published++);
-                    index++;
-                    skippedInRow = 0;
+                            + " ms behind; decoder reopened at "
+                            + String.format(java.util.Locale.ROOT, "%.1f", at) + " s"
+                            + (tooSlow ? ", now " + nextFps + " fps (the server could not decode faster)" : "") + ".");
                     continue;
                 }
-                index++;
-                if (late > frameNanos && skippedInRow < maxSkipInRow) {
-                    skippedInRow++;
-                    session.skipped.incrementAndGet();
-                    continue; // behind the clock: skip this frame, do not convert it
-                }
-                skippedInRow = 0;
-                if (late > 1_000_000_000L && !session.warnedSlow) {
-                    session.warnedSlow = true;
-                    plugin.getLogger().warning("Cinema4k: the decoder is slower than " + fps
-                            + " fps for room " + roomId + "; the picture will lag behind the audio."
-                            + " Lower the fps or the screen size.");
+                if (late > frameNanos) {
+                    if (stream.hasReadyFrame()) {
+                        session.skipped.incrementAndGet();
+                        continue; // a newer frame is already decoded: drop this one
+                    }
+                    if (behindSince == 0) {
+                        behindSince = now;
+                    }
+                } else {
+                    behindSince = 0;
                 }
                 sleepUntil(due);
                 previous = showFrame(session, previous, published++);
@@ -852,6 +869,39 @@ public final class PlaybackService implements Listener {
             }
         }
         session.glyph.push(ready);
+    }
+
+    /**
+     * Waits until frame 0 has left the server for every viewer: the sender thread has written it, and
+     * each connection's outgoing buffer is empty. A whole wall can take seconds on a slow link; starting
+     * the sound earlier is what made the sound begin before the picture. At most 10 s.
+     */
+    private void waitForFirstFrameDelivery(String roomId, Session session) {
+        if (session.patches == null) {
+            return;
+        }
+        long limit = System.nanoTime() + 10_000_000_000L;
+        while (sessions.get(roomId) == session && System.nanoTime() < limit) {
+            long sent = session.firstSentNanos;
+            if (sent != 0 && System.nanoTime() - sent > 50_000_000L) {
+                boolean drained = true;
+                for (Player p : session.viewers) {
+                    if (p.isOnline() && session.patches.pendingBytes(p) > 0) {
+                        drained = false;
+                        break;
+                    }
+                }
+                if (drained) {
+                    return;
+                }
+            }
+            LockSupport.parkNanos(5_000_000L);
+        }
+    }
+
+    private FrameStream.Transport transport() {
+        return "pipe".equalsIgnoreCase(config().getString("video.decoder-transport", "tcp"))
+                ? FrameStream.Transport.PIPE : FrameStream.Transport.TCP;
     }
 
     /**

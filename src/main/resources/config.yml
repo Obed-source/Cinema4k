@@ -30,6 +30,7 @@ video:
   maps:
     fps: 0                    # 0 = the video's own frame rate (like MCCinema); or a fixed rate
     max-fps: 60
+    min-fps: 15               # if the server cannot decode fast enough, the rate steps down to this, never below
     glow-frames: true         # glow item frames: every map at full brightness, no squares from room light
     min-changed-pixels: 0     # tiles with fewer changes wait (at most 3 frames). 0 = send every change
     max-kb-per-second: 0      # per viewer. 0 = no limit. With a limit, the oldest and biggest changes go first
@@ -43,6 +44,7 @@ video:
         enabled: true
         threshold: 4           # a pixel that changed less than this keeps its last palette index
       adaptive: true           # tune those numbers per frame for motion and flat scenes
+  decoder-transport: tcp     # tcp (fast, recommended on Windows) or pipe: how ffmpeg hands frames to the plugin
   nms: true            # true: send map patches with NMS (fast). false: Bukkit sendMap (about 20 fps max)
   fps: 15               # 1080p decodes at ~14 fps on a single core; 20 needs a smaller screen.
   fit-mode: letterbox   # crop or letterbox
