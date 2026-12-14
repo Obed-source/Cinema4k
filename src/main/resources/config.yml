@@ -11,7 +11,7 @@ video:
   dither: ordered       # ordered (small files, stable) or floyd (smoother, much larger files)
   pack-port: 25580      # local HTTP port that serves the audio resource packs
   pack-public-url: http://127.0.0.1:25580   # address clients use to download the pack
-  mode: glyphs          # glyphs: text displays + a font learned from the video, full colour, 60 fps (Paper 1.20.5+).
+  mode: maps            # glyphs: text displays + a font learned from the video, full colour, 60 fps (Paper 1.20.5+).
                         # maps: item frames with maps (palette colours). Glyph mode falls back to maps by itself
                         # if the server does not support it.
   glyph:
@@ -27,8 +27,14 @@ video:
     max-kb-per-viewer: 0   # bandwidth cap per viewer, KB per second. 0 = no limit. Over it, rows wait for the next second.
   sync:
     hard-seek-seconds: 2.0 # if playback falls this far behind the audio, reopen the decoder at the current time
-  maps:                    # colour conversion for maps mode; defaults match MCCinema's
-    dither:
+  maps:
+    fps: 0                    # 0 = the video's own frame rate (like MCCinema); or a fixed rate
+    max-fps: 60
+    glow-frames: true         # glow item frames: every map at full brightness, no squares from room light
+    min-changed-pixels: 0     # tiles with fewer changes wait (at most 3 frames). 0 = send every change
+    max-kb-per-second: 0      # per viewer. 0 = no limit. With a limit, the oldest and biggest changes go first
+    refresh-tiles-per-second: 30   # resend this many whole tiles per second, rotating, to repair any drift
+    dither:                   # colour conversion; defaults match MCCinema's
       kernel: floyd-steinberg   # floyd-steinberg, atkinson, stucki, none
       strength: 0.8             # how much of each pixel's error spreads to its neighbours
       error-threshold: 4        # errors smaller than this are not spread (less noise)
@@ -56,9 +62,9 @@ wall:
   max-height: 9           # a 4K screen (about 30x17 blocks, ~500 maps) is not supported
 
 audio:
-  start-delay-ms: 1000      # frame 0 is held this long before sound and picture start together
+  start-delay-ms: 0         # sound and picture start as soon as frame 0 is out (like MCCinema)
   offset-ms: 0              # delays the picture against the sound (raise it if the picture is early)
-  max-pack-wait-ms: 15000   # the start waits up to this long for every viewer to load the pack
+  max-pack-wait-ms: 0       # >0: hold frame 0 up to this long for every viewer's pack. Late packs join at the next segment
   segment-seconds: 5
   bitrate-kbps: 64
   drift-correction-seconds: 10

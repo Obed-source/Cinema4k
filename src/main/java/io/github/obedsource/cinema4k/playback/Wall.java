@@ -11,6 +11,7 @@ import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.GlowItemFrame;
 import org.bukkit.entity.ItemFrame;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
@@ -73,7 +74,7 @@ public final class Wall {
      * @param rows       tiles down
      */
     public static Wall build(World world, int[] min, int[] max, BlockFace viewerSide,
-                             int cols, int rows, MapView[] existing, boolean renderers) {
+                             int cols, int rows, MapView[] existing, boolean renderers, boolean glow) {
         Wall wall = new Wall();
         wall.cols = cols;
         wall.rows = rows;
@@ -108,6 +109,11 @@ public final class Wall {
                 view.setTrackingPosition(false);
                 if (renderers) {
                     view.addRenderer(new TileRenderer(wall, row * cols + col, cols * TILE, col * TILE, row * TILE));
+                } else {
+                    // Packet mode: Minecraft still sends each map once when a player starts seeing its
+                    // frame. Without a renderer that send is a blank map, which can land after our first
+                    // frame and leave that tile black or stale. This renderer makes it the current picture.
+                    view.addRenderer(new FirstViewRenderer(wall, cols * TILE, col * TILE, row * TILE));
                 }
                 wall.views.add(view);
 
@@ -116,7 +122,10 @@ public final class Wall {
                 meta.setMapView(view);
                 map.setItemMeta(meta);
 
-                ItemFrame frame = (ItemFrame) world.spawn(at, ItemFrame.class, f -> {
+                // Glow item frames draw their map at full brightness. Plain frames take the light level of
+                // their block, so uneven room light shows every map as a slightly different square.
+                Class<? extends ItemFrame> type = glow ? GlowItemFrame.class : ItemFrame.class;
+                ItemFrame frame = world.spawn(at, type, f -> {
                     f.setFacingDirection(facing, true);
                     f.setVisible(false);
                     f.setFixed(true);
@@ -204,6 +213,43 @@ public final class Wall {
     }
 
     private long renderNanos;
+
+    /**
+     * Draws the current frame into a player's map canvas once, the first time Minecraft renders the map
+     * for that player (when the frame comes into view). After that it does nothing, so the server does
+     * not send map data of its own: the packets from the playback thread keep the picture moving.
+     */
+    static final class FirstViewRenderer extends MapRenderer {
+        private final Wall wall;
+        private final int frameWidth;
+        private final int offsetX;
+        private final int offsetY;
+        private final java.util.Map<MapCanvas, Boolean> done = new java.util.WeakHashMap<>();
+
+        FirstViewRenderer(Wall wall, int frameWidth, int offsetX, int offsetY) {
+            super(true);
+            this.wall = wall;
+            this.frameWidth = frameWidth;
+            this.offsetX = offsetX;
+            this.offsetY = offsetY;
+        }
+
+        @Override
+        public void render(MapView map, MapCanvas canvas, org.bukkit.entity.Player player) {
+            FrameBuffer.Snapshot snap = wall.current();
+            if (snap == null || done.containsKey(canvas)) {
+                return;
+            }
+            done.put(canvas, Boolean.TRUE);
+            byte[] pixels = snap.pixels();
+            for (int y = 0; y < TILE; y++) {
+                int row = (offsetY + y) * frameWidth + offsetX;
+                for (int x = 0; x < TILE; x++) {
+                    canvas.setPixel(x, y, pixels[row + x]);
+                }
+            }
+        }
+    }
 
     static final class TileRenderer extends MapRenderer {
         private final Wall wall;

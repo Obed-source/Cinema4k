@@ -109,8 +109,9 @@ public final class ResourcePackServer implements AutoCloseable {
             for (int i = 0; i < segments.size(); i++) {
                 sounds.append(",\"").append(key).append("_s").append(i)
                         .append("\":{\"sounds\":[{\"name\":\"cinema4k:room/").append(roomId).append("_s").append(i)
-                        // Not streamed: a segment is a few seconds, and a streamed sound starts late and gaps.
-                        .append("\",\"stream\":false}]}");
+                        // Segments are only for late joiners (one segment, then the rest of the film is
+                        // not chained), so they stream: no client memory is held for them.
+                        .append("\",\"stream\":true}]}");
             }
             sounds.append('}');
             put(zip, "assets/cinema4k/sounds.json", sounds.toString());

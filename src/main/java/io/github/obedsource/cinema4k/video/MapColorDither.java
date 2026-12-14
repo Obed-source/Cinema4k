@@ -123,7 +123,9 @@ public final class MapColorDither {
             previousRgb = null;
             previousOut = null;
             prevAdj = null;
-            bands = Math.max(1, Math.min(h, Runtime.getRuntime().availableProcessors()));
+            // The error does not cross band edges, so each edge can show as a faint line. MCCinema keeps
+            // bands at least 32 rows tall; 64 rows makes the lines rarer still, at little cost in speed.
+            bands = Math.max(1, Math.min(h / 64, Runtime.getRuntime().availableProcessors()));
         }
         java.util.Arrays.fill(err, 0f);
         byte[] out = new byte[n];

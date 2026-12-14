@@ -35,6 +35,33 @@ public final class VideoPipeline {
         return scaleFilter(width, height, crop) + ",fps=" + fps + ",format=rgb24";
     }
 
+    /**
+     * The source's average frame rate from ffprobe (next to ffmpeg), or -1 if it cannot be read.
+     */
+    public static double probeFrameRate(String ffmpegPath, Path source) {
+        Path ff = Path.of(ffmpegPath);
+        String name = ff.getFileName().toString().replace("ffmpeg", "ffprobe");
+        String ffprobe = ff.getParent() == null ? name : ff.getParent().resolve(name).toString();
+        try {
+            Process p = new ProcessBuilder(ffprobe, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=avg_frame_rate", "-of", "csv=p=0", source.toString())
+                    .redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes()).trim();
+            if (!p.waitFor(20, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return -1;
+            }
+            String first = out.lines().findFirst().orElse("").trim();
+            String[] parts = first.split("/");
+            double value = parts.length == 2
+                    ? Double.parseDouble(parts[0]) / Double.parseDouble(parts[1])
+                    : Double.parseDouble(first);
+            return Double.isFinite(value) && value > 0 ? value : -1;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     /** Fits the source into width x height: crop to fill, or letterbox with black bars. */
     public static String scaleFilter(int width, int height, boolean crop) {
         return crop
