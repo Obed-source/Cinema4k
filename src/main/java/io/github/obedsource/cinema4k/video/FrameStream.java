@@ -52,8 +52,18 @@ public final class FrameStream implements AutoCloseable {
         return rgb;
     }
 
+    /** Set for maps playback: the colour conversion keeps state (the previous frame) between frames. */
+    private MapColorDither colorizer;
+
+    public void setColorizer(MapColorDither colorizer) {
+        this.colorizer = colorizer;
+    }
+
     /** Converts the frame most recently read with {@link #read()} into palette indexes. */
     public byte[] dither() {
+        if (colorizer != null) {
+            return colorizer.dither(rgb, width, height);
+        }
         return ordered
                 ? MapDither.ditherOrdered(rgb, width, height)
                 : MapDither.dither(rgb, width, height);

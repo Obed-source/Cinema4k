@@ -47,6 +47,14 @@ public final class GlyphScreen {
     private final Map<UUID, Player> spawned = new HashMap<>();
     final AtomicLong sentBytes = new AtomicLong();
     final AtomicLong droppedFrames = new AtomicLong();
+    /** Per viewer, bytes allowed each second; 0 = no limit. Each entry is {window start ns, bytes in window}. */
+    private long budgetBytesPerSecond;
+    private final Map<UUID, long[]> windows = new HashMap<>();
+
+    /** Caps what each viewer receives per second. A row over the cap waits for the next push. */
+    void setBudget(long bytesPerSecond) {
+        this.budgetBytesPerSecond = Math.max(0, bytesPerSecond);
+    }
 
     private GlyphScreen(TextDisplay[] rows, Key font) {
         this.rows = rows;
@@ -184,6 +192,16 @@ public final class GlyphScreen {
                 droppedFrames.incrementAndGet();
                 continue;
             }
+            long[] window = windows.computeIfAbsent(id, k -> new long[2]);
+            long nowNanos = System.nanoTime();
+            if (nowNanos - window[0] >= 1_000_000_000L) {
+                window[0] = nowNanos;
+                window[1] = 0;
+            }
+            if (budgetBytesPerSecond > 0 && window[1] >= budgetBytesPerSecond) {
+                droppedFrames.incrementAndGet(); // over budget this second; rows stay pending and go later
+                continue;
+            }
             List<Object> packets = new ArrayList<>();
             for (int r = 0; r < rows.length; r++) {
                 if (have[r] < version[r]) {
@@ -193,9 +211,12 @@ public final class GlyphScreen {
             }
             if (!packets.isEmpty()) {
                 GlyphPackets.sendBundle(p, packets);
-                sentBytes.addAndGet(packets.size() * (long) estimateRowBytes());
+                long bytes = packets.size() * (long) estimateRowBytes();
+                window[1] += bytes;
+                sentBytes.addAndGet(bytes);
             }
         }
+        windows.keySet().retainAll(present);
         // Viewers who left the room: remove the screen from their client.
         for (UUID id : new ArrayList<>(spawned.keySet())) {
             if (!present.contains(id)) {

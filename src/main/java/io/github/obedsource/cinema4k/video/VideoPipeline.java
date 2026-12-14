@@ -180,11 +180,17 @@ public final class VideoPipeline {
         return String.format("seg-%05d.c4k", index);
     }
 
-    /** Fills the buffer completely. Returns false at end of stream, including a partial last frame. */
+    private static final int READ_PIECE = 64 * 1024;
+
+    /**
+     * Fills the buffer completely. Returns false at end of stream, including a partial last frame.
+     * Reads in 64 KB pieces: on Windows, one read of a whole 6 MB frame from a process pipe takes about
+     * 60 ms, while 64 KB pieces take about 5 ms.
+     */
     static boolean readFully(InputStream in, byte[] buffer) throws IOException {
         int off = 0;
         while (off < buffer.length) {
-            int n = in.read(buffer, off, buffer.length - off);
+            int n = in.read(buffer, off, Math.min(READ_PIECE, buffer.length - off));
             if (n < 0) {
                 return false;
             }

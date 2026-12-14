@@ -24,7 +24,20 @@ video:
     max-prepare-seconds: 300   # how long a start waits for the dictionary to be learned (first play only)
     flip: false         # turn the screen 180 degrees if it is seen from behind
     y-offset-rows: 0    # move the picture up (+) or down (-) by this many tile rows
-  nms: true             # true: send map patches with NMS (fast). false: Bukkit sendMap (about 20 fps max)
+    max-kb-per-viewer: 0   # bandwidth cap per viewer, KB per second. 0 = no limit. Over it, rows wait for the next second.
+  sync:
+    hard-seek-seconds: 2.0 # if playback falls this far behind the audio, reopen the decoder at the current time
+  maps:                    # colour conversion for maps mode; defaults match MCCinema's
+    dither:
+      kernel: floyd-steinberg   # floyd-steinberg, atkinson, stucki, none
+      strength: 0.8             # how much of each pixel's error spreads to its neighbours
+      error-threshold: 4        # errors smaller than this are not spread (less noise)
+      quantization-bits: 2     # round the spread error to multiples of 2^bits (less churn)
+      temporal:
+        enabled: true
+        threshold: 4           # a pixel that changed less than this keeps its last palette index
+      adaptive: true           # tune those numbers per frame for motion and flat scenes
+  nms: true            # true: send map patches with NMS (fast). false: Bukkit sendMap (about 20 fps max)
   fps: 15               # 1080p decodes at ~14 fps on a single core; 20 needs a smaller screen.
   fit-mode: letterbox   # crop or letterbox
   quality:

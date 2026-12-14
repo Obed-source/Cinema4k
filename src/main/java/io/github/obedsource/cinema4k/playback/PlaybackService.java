@@ -20,6 +20,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
 import java.util.logging.Level;
@@ -42,6 +43,7 @@ import org.bukkit.scheduler.BukkitTask;
 import io.github.obedsource.cinema4k.lang.Messages;
 import io.github.obedsource.cinema4k.room.Room;
 import io.github.obedsource.cinema4k.video.FrameStream;
+import io.github.obedsource.cinema4k.video.MapColorDither;
 import io.github.obedsource.cinema4k.video.VideoPipeline;
 import io.github.obedsource.cinema4k.video.glyph.GlyphCodebook;
 import io.github.obedsource.cinema4k.video.glyph.GlyphEncoder;
@@ -68,12 +70,20 @@ import io.github.obedsource.cinema4k.video.glyph.GlyphTrainer;
  */
 public final class PlaybackService implements Listener {
 
+    /** Opens the decoder at a given time in the video. Used to jump after a long stall. */
+    @FunctionalInterface
+    private interface Reopen {
+        FrameStream at(double seconds) throws IOException;
+    }
+
     private static final class Session {
         final Wall wall;                // maps mode only
         final GlyphScreen glyph;        // glyph mode only
         final GlyphEncoder encoder;     // glyph mode only
         final FrameBuffer buffer = new FrameBuffer();
-        final FrameStream stream;
+        FrameStream stream;
+        /** Set when the session is created; null only in tests. */
+        Reopen reopen;
         final List<Integer> mapIds;
         final PatchSender patches;
         final List<Player> startMembers;
@@ -97,7 +107,11 @@ public final class PlaybackService implements Listener {
         volatile long firstFrameNanos;
         /** The shared clock: the instant the sound was started. 0 until then. */
         volatile long t0;
+        /** Index of the next audio segment to start (segmented audio only). */
+        int nextSegment;
         volatile boolean finished;
+        /** The newest frame the decoder produced for the sender; replaced when the sender is busy. */
+        final AtomicReference<PendingFrame> pending = new AtomicReference<>();
         /** Read by the decoding thread; replaced by the main thread every few ticks. */
         volatile List<Player> viewers;
         Set<UUID> knownViewers = new HashSet<>();
@@ -167,15 +181,8 @@ public final class PlaybackService implements Listener {
             packLoaded.remove(player.getUniqueId());
             return;
         }
+        // A late viewer hears the next segment boundary: playDueSegments reaches every loaded viewer.
         packLoaded.add(player.getUniqueId());
-        for (Map.Entry<String, Session> entry : sessions.entrySet()) {
-            Session session = entry.getValue();
-            if (session.t0 == 0 || session.audioPlayed.contains(player.getUniqueId())
-                    || !session.viewers.contains(player)) {
-                continue;
-            }
-            joinAudioLate(entry.getKey(), session, player);
-        }
     }
 
     /** Who is in a room right now. Set by the plugin so late joiners receive the picture too. */
@@ -342,7 +349,40 @@ public final class PlaybackService implements Listener {
                 "Cinema4k-Decode-" + room.id());
         session.thread.setDaemon(true);
         session.thread.start();
+        if (session.patches != null) {
+            Thread sender = new Thread(() -> sendLoop(room.id(), session), "Cinema4k-Send-" + room.id());
+            sender.setDaemon(true);
+            sender.start();
+        }
         session.tick = Bukkit.getScheduler().runTaskTimer(plugin, () -> tick(room.id(), session), 1L, 1L);
+    }
+
+    /** A frame waiting to be sent, with its number (the number drives the tile refresh rotation). */
+    private record PendingFrame(long published, byte[] pixels) {
+    }
+
+    /**
+     * Sends the newest frame, one at a time. If sending falls behind, the frames in between are dropped:
+     * viewers get the latest picture, and the decoding clock is never delayed by the network.
+     */
+    private void sendLoop(String roomId, Session session) {
+        try {
+            while (sessions.get(roomId) == session) {
+                PendingFrame frame = session.pending.getAndSet(null);
+                if (frame == null) {
+                    if (session.finished) {
+                        return;
+                    }
+                    LockSupport.parkNanos(1_000_000L);
+                    continue;
+                }
+                long start = System.nanoTime();
+                sendFrame(session, frame.pixels(), frame.published());
+                session.sendNanos.addAndGet(System.nanoTime() - start);
+            }
+        } catch (Throwable t) {
+            plugin.getLogger().log(Level.SEVERE, "Cinema4k sender crashed for " + roomId, t);
+        }
     }
 
     private Session startGlyphs(Room room, Collection<Player> members, GlyphAssets assets, World world,
@@ -377,7 +417,10 @@ public final class PlaybackService implements Listener {
                 Math.max(1, config().getInt("video.glyph.threads", Math.max(1, Runtime.getRuntime().availableProcessors() / 2))));
         plugin.getLogger().info("Cinema4k: room " + room.id() + " plays in glyph mode, " + assets.cols() + "x"
                 + assets.rows() + " tiles (" + w + "x" + h + " px) at " + fps + " fps.");
-        return new Session(null, screen, encoder, stream, List.copyOf(members), null, List.of());
+        screen.setBudget(config().getInt("video.glyph.max-kb-per-viewer", 0) * 1024L);
+        Session session = new Session(null, screen, encoder, stream, List.copyOf(members), null, List.of());
+        session.reopen = at -> new FrameStream(ffmpeg, source, at, w, h, fps, crop, true);
+        return session;
     }
 
     private Session startMaps(Room room, Collection<Player> members, World world, int[] min, int[] max,
@@ -401,7 +444,33 @@ public final class PlaybackService implements Listener {
             members.forEach(p -> messages.send(p, "video.failed", "%reason%", "ffmpeg did not start"));
             return null;
         }
-        return new Session(wall, null, null, stream, List.copyOf(members), patches, mapIds);
+        stream.setColorizer(new MapColorDither(mapDitherSettings()));
+        Session session = new Session(wall, null, null, stream, List.copyOf(members), patches, mapIds);
+        session.reopen = at -> {
+            FrameStream fresh = new FrameStream(ffmpeg, source, at, width, height, fps, crop, ordered);
+            fresh.setColorizer(new MapColorDither(mapDitherSettings()));
+            return fresh;
+        };
+        return session;
+    }
+
+    /** The maps colour settings from config (video.maps.dither). Defaults match MCCinema's. */
+    private MapColorDither.Settings mapDitherSettings() {
+        MapColorDither.Settings d = MapColorDither.Settings.defaults();
+        MapColorDither.Kernel kernel = switch (config().getString("video.maps.dither.kernel", "floyd-steinberg")
+                .toLowerCase(java.util.Locale.ROOT)) {
+            case "atkinson" -> MapColorDither.Kernel.ATKINSON;
+            case "stucki" -> MapColorDither.Kernel.STUCKI;
+            case "none" -> MapColorDither.Kernel.NONE;
+            default -> MapColorDither.Kernel.FLOYD_STEINBERG;
+        };
+        return new MapColorDither.Settings(kernel,
+                config().getDouble("video.maps.dither.strength", d.strength()),
+                config().getInt("video.maps.dither.error-threshold", d.errorThreshold()),
+                config().getBoolean("video.maps.dither.temporal.enabled", d.temporal()),
+                config().getInt("video.maps.dither.temporal.threshold", d.temporalThreshold()),
+                config().getInt("video.maps.dither.quantization-bits", d.quantBits()),
+                config().getBoolean("video.maps.dither.adaptive", d.adaptive()));
     }
 
     // ------------------------------------------------------------------ tick
@@ -448,6 +517,11 @@ public final class PlaybackService implements Listener {
                 session.t0 = System.nanoTime();
             }
         }
+        if (session.audioStarted && session.t0 != 0) {
+            double elapsed = (System.nanoTime() - session.t0) / 1e9
+                    + config().getLong("audio.offset-ms", 0) / 1000.0;
+            playDueSegments(roomId, session, elapsed);
+        }
 
         if (session.ticks % 100 == 0) {
             logStats(roomId, session);
@@ -490,6 +564,13 @@ public final class PlaybackService implements Listener {
             plugin.getLogger().warning("No audio pack ready for " + roomId + "; the movie plays without sound.");
             return;
         }
+        if (pack.segmentCount() > 0) {
+            // Like MCCinema: the sound is played as fixed segments, each started by the server clock at
+            // its boundary (see playDueSegments). Nothing plays on the client's own clock, so errors do not add up.
+            session.nextSegment = 0;
+            playDueSegments(roomId, session, 0.0);
+            return;
+        }
         for (Player p : session.viewers) {
             if (!p.isOnline()) {
                 continue;
@@ -505,27 +586,25 @@ public final class PlaybackService implements Listener {
     }
 
     /**
-     * Sound for a player who was not ready when the movie started. Minecraft cannot start a sound
-     * part-way, so the player waits for the next segment boundary and hears that segment, in sync.
+     * Plays every segment whose start time has passed. Segment n starts at n * segment seconds after
+     * t0, so a late segment is still played at its own time and never shifted. Called from the tick.
      */
-    private void joinAudioLate(String roomId, Session session, Player player) {
+    private void playDueSegments(String roomId, Session session, double elapsedSeconds) {
         ResourcePackServer.Pack pack = packsByRoom.get(roomId);
         if (pack == null || pack.segmentCount() == 0) {
             return;
         }
         double segment = config().getDouble("audio.segment-seconds", 5.0);
-        double elapsed = (System.nanoTime() - session.t0) / 1e9;
-        int index = (int) Math.ceil(elapsed / segment);
-        if (index >= pack.segmentCount()) {
-            return;
-        }
-        double wait = index * segment - elapsed;
-        session.audioPlayed.add(player.getUniqueId());
-        Bukkit.getScheduler().runTaskLater(plugin, () -> {
-            if (player.isOnline() && sessions.get(roomId) == session) {
-                playMovieSound(player, pack.segmentKey(index));
+        while (session.nextSegment < pack.segmentCount() && elapsedSeconds >= session.nextSegment * segment) {
+            String key = pack.segmentKey(session.nextSegment);
+            for (Player p : session.viewers) {
+                if (p.isOnline() && packLoaded.contains(p.getUniqueId())) {
+                    session.audioPlayed.add(p.getUniqueId());
+                    playMovieSound(p, key);
+                }
             }
-        }, Math.max(0L, Math.round(wait * 20.0)));
+            session.nextSegment++;
+        }
     }
 
     /** The sound follows the player, so walking around the room does not fade it. */
@@ -605,8 +684,8 @@ public final class PlaybackService implements Listener {
 
     /**
      * Shows frame 0 and holds it until the sound starts (t0). Then frame i is due at
-     * t0 + offset + i / fps. If decoding falls behind, frames are skipped without converting them,
-     * at most fps / 5 in a row so the picture never freezes.
+     * t0 + offset + i / fps. Behind the clock, the loop drops frames without converting them and
+     * reopens the decoder after a long stall, so the picture stays with the audio.
      */
     private void decodeLoop(String roomId, Session session, int fps) {
         long frameNanos = 1_000_000_000L / fps;
@@ -684,9 +763,8 @@ public final class PlaybackService implements Listener {
         boolean[] changed = Wall.changedTiles(previous, pixels, width, cols, rows);
         session.buffer.publish(pixels, changed);
         if (session.patches != null) {
-            long sendStart = System.nanoTime();
-            sendFrame(session, pixels, published);
-            session.sendNanos.addAndGet(System.nanoTime() - sendStart);
+            // Hand the frame to the sender thread and go on: sending must never hold up the clock.
+            session.pending.set(new PendingFrame(published, pixels));
         }
         return pixels;
     }
@@ -739,20 +817,30 @@ public final class PlaybackService implements Listener {
         int refresh = published % 4 == 0 ? (int) ((published / 4) % tiles) : -1;
 
         for (Map.Entry<byte[], List<Player>> group : groups.entrySet()) {
+            byte[] base = group.getKey();
+            // What this group's clients will show after the patches: the old frame, with each sent tile replaced.
+            byte[] merged = base == null ? next : base.clone();
             long[] bytes = new long[1];
-            List<Object> packets = buildPatches(s, group.getKey(), next, refresh, bytes);
+            List<Object> packets = buildPatches(s, base, next, merged, refresh, bytes);
             for (Player p : group.getValue()) {
                 if (!packets.isEmpty()) {
                     s.patches.sendFrame(p, packets);
                     s.sentBytes.addAndGet(bytes[0]);
                 }
-                s.lastFrames.put(p.getUniqueId(), next);
+                s.lastFrames.put(p.getUniqueId(), merged);
             }
         }
     }
 
+    /**
+     * A tile with fewer changed pixels than this is not sent (MCCinema's minimum change per tile, 0.2% of
+     * 128x128). Its changes stay pending in the viewer's base, so they go out once they add up.
+     */
+    private static final int MIN_CHANGED_PIXELS_PER_TILE = 33;
+
     /** Patch packets that turn {@code base} into {@code next}. A null base means the whole frame. */
-    private static List<Object> buildPatches(Session s, byte[] base, byte[] next, int refreshTile, long[] bytesOut) {
+    private static List<Object> buildPatches(Session s, byte[] base, byte[] next, byte[] merged,
+                                             int refreshTile, long[] bytesOut) {
         List<Object> out = new ArrayList<>();
         int cols = s.wall.cols();
         int rows = s.wall.rows();
@@ -771,6 +859,7 @@ public final class PlaybackService implements Listener {
                     minY = tile;
                     maxX = -1;
                     maxY = -1;
+                    int changedPixels = 0;
                     for (int y = 0; y < tile; y++) {
                         int row = origin + y * width;
                         if (Arrays.equals(base, row, row + tile, next, row, row + tile)) {
@@ -778,6 +867,7 @@ public final class PlaybackService implements Listener {
                         }
                         for (int x = 0; x < tile; x++) {
                             if (base[row + x] != next[row + x]) {
+                                changedPixels++;
                                 if (x < minX) minX = x;
                                 if (x > maxX) maxX = x;
                                 if (y < minY) minY = y;
@@ -785,8 +875,8 @@ public final class PlaybackService implements Listener {
                             }
                         }
                     }
-                    if (maxX < 0) {
-                        continue;
+                    if (maxX < 0 || changedPixels < MIN_CHANGED_PIXELS_PER_TILE) {
+                        continue; // unchanged, or too little to be worth a packet: merged keeps the base
                     }
                 }
                 int w = maxX - minX + 1;
@@ -794,6 +884,9 @@ public final class PlaybackService implements Listener {
                 byte[] data = new byte[w * h];
                 for (int y = 0; y < h; y++) {
                     System.arraycopy(next, origin + (minY + y) * width + minX, data, y * w, w);
+                }
+                for (int y = 0; y < tile; y++) {
+                    System.arraycopy(next, origin + y * width, merged, origin + y * width, tile);
                 }
                 bytesOut[0] += data.length;
                 out.add(s.patches.patch(s.mapIds.get(index), minX, minY, w, h, data));
